@@ -1,0 +1,381 @@
+package dev.memorymonitor
+
+import android.graphics.Color
+import android.os.Handler
+import android.os.Looper
+import android.text.TextUtils
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.BaseAdapter
+import android.widget.Button
+import android.widget.CheckBox
+import android.widget.LinearLayout
+import android.widget.ListView
+import android.widget.TextView
+import android.widget.Toast
+
+/**
+ * 「可清理」标签页：候选进程的勾选与批量清理。
+ *
+ * 从独立清理页迁移而来，与「全部进程」同处一个页面，只是切换标签，
+ * 不再有"清理列表 / 一键清理 / 清理系统进程"多个入口和多种叫法。
+ */
+class CleanableView(private val host: ProcessListActivity) : LinearLayout(host) {
+
+    private val handler = Handler(Looper.getMainLooper())
+    private val prefs get() = host.prefs
+
+    private lateinit var tvHeader: TextView
+    private lateinit var tvStats: TextView
+    private lateinit var tvLast: TextView
+    private lateinit var cbRemember: CheckBox
+    private lateinit var btnClean: Button
+    private lateinit var listView: ListView
+    private lateinit var btnRefresh: Button
+
+    private var items = listOf<ProcScanner.Proc>()          // 按包名去重后的候选
+    private val selection = mutableMapOf<String, Boolean>() // 包名 -> 是否勾选
+    private var refreshing = false
+    private var cleaning = false
+    private var loadedOnce = false
+    // 列表代际号：清理后在途的旧结果自动作废，不会把已清理项刷回列表。
+    private var listGeneration = 0
+
+    private val adapter = object : BaseAdapter() {
+        override fun getCount(): Int = items.size
+        override fun getItem(position: Int): Any = items[position]
+        override fun getItemId(position: Int): Long = position.toLong()
+
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
+            val p = items[position]
+            val row: View
+            val h: Row
+            if (convertView is LinearLayout && convertView.tag is Row) {
+                row = convertView
+                h = row.tag as Row
+            } else {
+                h = Row(host)
+                row = h.root
+                row.tag = h
+            }
+            val key = p.key()
+            // 先摘掉监听，避免复用时 isChecked 赋值触发误改
+            h.check.setOnCheckedChangeListener(null)
+            h.check.isChecked = selection[key] ?: true
+            h.check.setOnCheckedChangeListener { _, checked ->
+                selection[key] = checked
+                updateStats()
+            }
+            h.name.text = p.label
+            h.sub.text = p.identifier
+            h.rss.text = "总 ${MemoryReader.formatKb(p.rssKb)}"
+            h.privateMem.text = "独立 ${mem(p, p.breakdown.privateKb)}"
+            h.sharedMem.text = "共享 ${mem(p, p.breakdown.sharedKb)}"
+            return row
+        }
+    }
+
+    init {
+        orientation = VERTICAL
+        setBackgroundColor(Color.parseColor("#F5F5F5"))
+        build()
+    }
+
+    private fun build() {
+        val dp = resources.displayMetrics.density
+        fun px(v: Int) = (v * dp).toInt()
+
+        tvHeader = TextView(host).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(Color.WHITE)
+            setPadding(px(12), px(9), px(12), px(9))
+        }
+        addView(tvHeader, LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+
+        val actions = LinearLayout(host).apply {
+            orientation = HORIZONTAL
+            setPadding(px(10), px(8), px(10), px(6))
+        }
+        val btnAll = Button(host).apply {
+            text = "全选"
+            isAllCaps = false
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setOnClickListener {
+                val all = items.isNotEmpty() && items.all { selection[it.key()] != false }
+                items.forEach { selection[it.key()] = !all }
+                adapter.notifyDataSetChanged()
+                updateStats()
+            }
+        }
+        btnRefresh = Button(host).apply {
+            text = "刷新"
+            isAllCaps = false
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setOnClickListener { refresh(forceRefresh = true) }
+        }
+        actions.addView(btnAll, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+        (btnAll.layoutParams as LayoutParams).rightMargin = px(4)
+        actions.addView(btnRefresh, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+        addView(actions, LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+
+        tvStats = TextView(host).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(Color.parseColor("#616161"))
+            setPadding(px(14), 0, px(14), px(4))
+        }
+        addView(tvStats, LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+
+        tvLast = TextView(host).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextColor(Color.parseColor("#2E7D32"))
+            setPadding(px(14), 0, px(14), px(6))
+            visibility = GONE
+        }
+        addView(tvLast, LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+
+        listView = ListView(host).apply {
+            dividerHeight = 1
+            setDivider(android.graphics.drawable.ColorDrawable(Color.parseColor("#E0E0E0")))
+            cacheColorHint = Color.TRANSPARENT
+            adapter = this@CleanableView.adapter
+        }
+        addView(listView, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
+
+        val footer = LinearLayout(host).apply {
+            orientation = VERTICAL
+            setPadding(px(12), px(8), px(12), px(12))
+            setBackgroundColor(Color.parseColor("#ECEFF1"))
+        }
+        cbRemember = CheckBox(host).apply {
+            text = "记住本次勾选（下次进入自动恢复）"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextColor(Color.parseColor("#37474F"))
+            isChecked = prefs.rememberCleanSelection
+            setOnCheckedChangeListener { _, checked -> prefs.rememberCleanSelection = checked }
+        }
+        footer.addView(cbRemember, LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+        btnClean = Button(host).apply {
+            text = "清理所选"
+            isAllCaps = false
+            textSize = 15f
+            setTextColor(Color.WHITE)
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(Color.parseColor("#6A1B9A"))
+                cornerRadius = px(8).toFloat()
+            }
+            setOnClickListener { cleanSelected() }
+        }
+        footer.addView(btnClean, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+            topMargin = px(6)
+        })
+        addView(footer, LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+    }
+
+    private fun ProcScanner.Proc.key(): String = packageName ?: identifier
+
+    /** 读不到细分内存时显示 —，不显示误导性的 0；读到 0 就是 0（用 valid 区分）。 */
+    private fun mem(p: ProcScanner.Proc, kb: Long): String =
+        if (!p.breakdown.valid) "—" else MemoryReader.formatKb(kb)
+
+    // ---- 数据 ----
+
+    fun onShown() {
+        if (!loadedOnce) refresh()
+    }
+
+    fun refresh(forceRefresh: Boolean = false) {
+        if (refreshing) return
+        refreshing = true
+        btnRefresh.isEnabled = false
+        loadedOnce = true
+        tvHeader.text = if (ShellExec.isAuthorized()) {
+            val root = ProcessKiller.shizukuIsRoot()
+            "● Shizuku ${if (root) "Root" else "ADB"} 模式 —— 可勾选清理用户 + 系统应用"
+        } else {
+            "● 普通模式 —— 授权 Shizuku 后可查看 / 清理更多进程"
+        }
+        tvHeader.setBackgroundColor(Color.parseColor(if (ShellExec.isAuthorized()) "#2E7D32" else "#EF6C00"))
+        if (items.isEmpty()) tvStats.text = "扫描中…"
+        val gen = ++listGeneration
+
+        Thread {
+            try {
+                // 阶段一：只扫描 + 过滤，不读 smaps；快照命中时零扫描。
+                val raw = RedundantCleaner.smartCandidatesFast(host, forceRefresh)
+                handler.post {
+                    if (host.isFinishing || host.isDestroyed || gen != listGeneration) return@post
+                    applyItems(raw)
+                }
+                // 阶段二：只给候选进程补细分内存，快照命中时直接吃缓存。
+                val enriched = ProcScanner.withBreakdowns(raw)
+                handler.post {
+                    if (host.isFinishing || host.isDestroyed || gen != listGeneration) return@post
+                    ProcScanner.publishSnapshot(enriched)
+                    applyItems(enriched)
+                }
+            } catch (_: Throwable) {
+                handler.post {
+                    if (host.isFinishing || host.isDestroyed || gen != listGeneration) return@post
+                    if (items.isEmpty()) tvStats.text = "扫描失败，请点「刷新」重试"
+                }
+            } finally {
+                // 统一复位刷新态：即使 post 被代际号/生命周期跳过，按钮也不会永久灰掉。
+                handler.post {
+                    if (host.isFinishing || host.isDestroyed) return@post
+                    refreshing = false
+                    btnRefresh.isEnabled = true
+                }
+            }
+        }.start()
+    }
+
+    private fun applyItems(newItems: List<ProcScanner.Proc>) {
+        items = newItems
+        val remembered = prefs.redundantSelection
+        if (selection.isEmpty()) {
+            items.forEach { selection[it.key()] = remembered[it.key()] != false }
+        } else {
+            items.forEach { if (!selection.containsKey(it.key())) selection[it.key()] = remembered[it.key()] != false }
+        }
+        adapter.notifyDataSetChanged()
+        updateStats()
+    }
+
+    private fun selectedItems(): List<ProcScanner.Proc> = items.filter { selection[it.key()] != false }
+
+    private fun updateStats() {
+        val sel = selectedItems()
+        val rss = sel.sumOf { it.rssKb }
+        val anyValid = sel.any { it.breakdown.valid }
+        val priv = sel.sumOf { it.breakdown.privateKb }
+        val shared = sel.sumOf { it.breakdown.sharedKb }
+        tvStats.text = if (items.isEmpty() && loadedOnce) {
+            "无候选进程：普通模式权限受限，请授权 Shizuku 后点「刷新」"
+        } else {
+            "已选 ${sel.size} / ${items.size} 项 · 总 ${MemoryReader.formatKb(rss)} · " +
+                    "独立 ${if (anyValid) MemoryReader.formatKb(priv) else "—"} · " +
+                    "共享 ${if (anyValid) MemoryReader.formatKb(shared) else "—"}"
+        }
+        btnClean.text = "清理所选 (${sel.size})"
+        btnClean.isEnabled = sel.isNotEmpty() && !cleaning
+    }
+
+    private fun cleanSelected() {
+        if (cleaning) return
+        if (!ShellExec.isAuthorized()) {
+            Toast.makeText(host, "清理需要 Shizuku 授权", Toast.LENGTH_LONG).show()
+            host.requestShizuku()
+            return
+        }
+        val sel = selectedItems()
+        if (sel.isEmpty()) {
+            Toast.makeText(host, "未勾选任何应用", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        // 是否记住本次勾选：开启才写记忆，关闭则保持已有记忆不变
+        if (prefs.rememberCleanSelection) {
+            val merged = prefs.redundantSelection.toMutableMap()
+            items.forEach { merged[it.key()] = selection[it.key()] != false }
+            prefs.redundantSelection = merged
+        }
+
+        val snap = RedundantCleaner.Preview(
+            count = sel.size,
+            kb = sel.sumOf { it.rssKb },
+            packages = sel.map { it.key() },
+            pkgRss = sel.associate { it.key() to it.rssKb },
+            pkgLabel = sel.associate { it.key() to it.label }
+        )
+        cleaning = true
+        btnClean.text = "清理中…"
+        btnClean.isEnabled = false
+        Thread {
+            val result = RedundantCleaner.cleanSnapshot(snap)
+            handler.post {
+                if (host.isFinishing || host.isDestroyed) return@post
+                cleaning = false
+                Toast.makeText(host, result.summary, Toast.LENGTH_LONG).show()
+                // 清理完不再重扫：按确实成功的包名在本地精确移除，列表立即可用。
+                val okSet = result.okNames.toSet()
+                if (okSet.isNotEmpty()) {
+                    listGeneration++
+                    refreshing = false
+                    items = items.filter { it.key() !in okSet }
+                    okSet.forEach { selection.remove(it) }
+                    adapter.notifyDataSetChanged()
+                    if (items.isNotEmpty()) ProcScanner.publishSnapshot(items)
+                }
+                showLastResult(result.summary)
+                updateStats()
+            }
+        }.start()
+    }
+
+    private fun showLastResult(summary: String) {
+        tvLast.text = "上次清理：$summary"
+        tvLast.visibility = VISIBLE
+    }
+
+    /** 行 View 复用容器。 */
+    private class Row(ctx: android.content.Context) {
+        val dp = ctx.resources.displayMetrics.density
+        fun px(v: Int) = (v * dp).toInt()
+
+        val root = LinearLayout(ctx).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(px(8), px(7), px(10), px(7))
+            setBackgroundColor(Color.WHITE)
+        }
+        val check = CheckBox(ctx).apply { isFocusable = false }
+        val name = TextView(ctx).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextColor(Color.parseColor("#212121"))
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        val sub = TextView(ctx).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            setTextColor(Color.parseColor("#8A8A8A"))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        val rss = TextView(ctx).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(Color.parseColor("#2E7D32"))
+            gravity = Gravity.END
+        }
+        val privateMem = TextView(ctx).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            setTextColor(Color.parseColor("#1565C0"))
+            gravity = Gravity.END
+        }
+        val sharedMem = TextView(ctx).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            setTextColor(Color.parseColor("#6A1B9A"))
+            gravity = Gravity.END
+        }
+
+        init {
+            root.addView(check, LinearLayout.LayoutParams(px(34), LinearLayout.LayoutParams.WRAP_CONTENT))
+            val mid = LinearLayout(ctx).apply {
+                orientation = VERTICAL
+                addView(name)
+                addView(sub)
+            }
+            root.addView(mid, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            val right = LinearLayout(ctx).apply {
+                orientation = VERTICAL
+                gravity = Gravity.END
+                addView(rss)
+                addView(privateMem)
+                addView(sharedMem)
+            }
+            root.addView(right, LinearLayout.LayoutParams(px(92), LinearLayout.LayoutParams.WRAP_CONTENT))
+        }
+    }
+}

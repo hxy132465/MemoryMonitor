@@ -1,0 +1,511 @@
+package dev.memorymonitor
+
+import android.app.ActivityManager
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
+import android.graphics.drawable.Drawable
+
+/**
+ * Collects process information. All shell work goes through ShellExec so that
+ * Shizuku (ADB/root level) is used automatically when authorized.
+ *
+ * - PID -> package: ActivityManager.getRunningAppProcesses() first, then
+ *   PackageManager.getPackagesForUid(uid) as fallback.
+ * - CPU%: delta of utime+stime from /proc/<pid>/stat between two scans.
+ * - Icon / label: PackageManager cache, looked up once per package.
+ */
+object ProcScanner {
+
+    /**
+     * 包级元数据。刻意不含 Drawable：文本元数据很轻，可以缓存几百条；
+     * 图标是大头，单独用很小的 LRU 缓存，避免几百个 Drawable 常驻。
+     */
+    private data class PkgMeta(val label: String, val system: Boolean)
+
+    /**
+     * 进程内存细分，来自 /proc/<pid>/smaps_rollup（无 rollup 时回退 smaps 汇总）：
+     * - rssKb     驻留内存       = Rss，与 private+shared 同源同刻，作为"总内存"权威值
+     * - privateKb 独立内存 (USS) = Private_Clean + Private_Dirty，进程独占、杀掉即可回收
+     * - sharedKb  共享内存       = Shared_Clean + Shared_Dirty，与其他进程共享的库/页
+     * - pssKb     比例分摊内存   = Pss，共享页按引用进程数折算后的真实占用
+     * - valid     是否真的读到了该进程的 smaps（区分"读到 0"与"读不到"）
+     *
+     * 关键：这四项在同一次 shell 调用、同一时刻读取，保证 rss ≈ private+shared。
+     * 不再让"总内存(ps)"与"细分(smaps)"来自两个数据源/两个时刻而对不上。
+     */
+    data class MemBreakdown(
+        val rssKb: Long = 0,
+        val pssKb: Long = 0,
+        val privateKb: Long = 0,
+        val sharedKb: Long = 0,
+        val valid: Boolean = false
+    )
+
+    data class Proc(
+        val pid: Int,
+        val uid: Int,
+        val comm: String,
+        val processName: String,
+        val packageName: String?,
+        val label: String,
+        val icon: Drawable?,
+        val rssKb: Long,
+        val cpu: Float,
+        val isSystem: Boolean,
+        val oomAdj: Int = -1,
+        val breakdown: MemBreakdown = MemBreakdown()
+    ) {
+        /** The package / process identifier shown as the second line. */
+        val identifier: String
+            get() = packageName ?: processName.ifBlank { comm }
+    }
+
+    data class Detail(
+        val name: String = "",
+        val state: String = "",
+        val threads: String = "",
+        val nice: String = "",
+        val cmdline: String = "",
+        val exe: String = ""
+    )
+
+    private const val HZ = 100.0 // Android standard USER_HZ
+    /** Cap cached icons: only the few rows currently on screen need a Drawable. */
+    private const val MAX_ICON_CACHE = 48
+    /** 文本元数据缓存上限（label / 是否系统应用），数量级远小于内存占用。 */
+    private const val MAX_META_CACHE = 600
+    private var prevJiffies: Map<Int, Long> = emptyMap()
+    private var prevTimeMs: Long = 0L
+    private var oomAdjMap: Map<Int, Int> = emptyMap()
+
+    private val metaCache = HashMap<String, PkgMeta>()
+    // 包名是否存在（含"不存在"）：进程名逐级裁剪时会反复查询，缓存避免重复抛异常。
+    private val pkgExistsCache = HashMap<String, Boolean>()
+    // Access-ordered LRU: least-recently-seen icons are evicted first.
+    private val iconCache = object : LinkedHashMap<String, Drawable>(MAX_ICON_CACHE, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Drawable>?): Boolean =
+            size > MAX_ICON_CACHE
+    }
+    private var genericIcon: Drawable? = null
+
+    // ---- 页面间共享的短 TTL 扫描快照：消除「进程页 → 清理页」的重复扫描 ----
+    // 进程页扫描后发布一次完整结果（含细分内存），随后打开的清理页/悬浮窗
+    // 在 TTL 内直接复用，避免再跑一遍 ps / /proc 遍历 / smaps，做到秒开。
+    private var sharedSnapshot: List<Proc>? = null
+    private var sharedSnapshotAt = 0L
+    // 20 秒内认为快照仍然可用：进程页 → 清理页、面板反复展开、清理后再次查看
+    // 这些连续操作都落在窗口内，不必重新跑 ps / 遍历 /proc / 读 smaps。
+    // 超过窗口或用户点「刷新」才真正重扫，保证数据不会长期陈旧。
+    private const val SNAPSHOT_TTL_MS = 20_000L
+
+    // smaps 读取结果缓存：同一批 pid 在 TTL 内不再重复读（清理页刷新/来回切页时命中）。
+    private var breakdownCache: Map<Int, MemBreakdown> = emptyMap()
+    private var breakdownCacheAt = 0L
+    // 与快照同一时间窗：同一批 pid 反复读 smaps 直接命中，来回切页不再重复读。
+    private const val BREAKDOWN_TTL_MS = 20_000L
+
+    /** Called when the Shizuku state changes so packages become visible. */
+    fun resetCache() {
+        metaCache.clear()
+        pkgExistsCache.clear()
+        iconCache.clear()
+        genericIcon = null
+        prevJiffies = emptyMap()
+        prevTimeMs = 0L
+        oomAdjMap = emptyMap()
+        invalidateSnapshot()
+    }
+
+    /** 进程页扫描完成后发布共享快照（结果已含 breakdown）。 */
+    fun publishSnapshot(procs: List<Proc>) {
+        sharedSnapshot = procs
+        sharedSnapshotAt = System.currentTimeMillis()
+    }
+
+    /**
+     * 取共享快照。TTL 内且非空才命中；过期返回 null 让调用方重新扫描。
+     * 注意：快照含 Drawable 引用，调用方用完即弃，不长期持有。
+     */
+    fun takeSnapshot(): List<Proc>? {
+        val s = sharedSnapshot ?: return null
+        return if (System.currentTimeMillis() - sharedSnapshotAt < SNAPSHOT_TTL_MS && s.isNotEmpty()) s else null
+    }
+
+    /** 共享快照的有效期（毫秒），供 UI 复用同一套「多久内不必重扫」口径。 */
+    fun snapshotTtlMs(): Long = SNAPSHOT_TTL_MS
+
+    /** 清理进程后 / 授权变化后让快照与 smaps 缓存失效，确保下次拿到真实数据。 */
+    fun invalidateSnapshot() {
+        sharedSnapshot = null
+        sharedSnapshotAt = 0L
+        breakdownCache = emptyMap()
+        breakdownCacheAt = 0L
+    }
+
+    /**
+     * Drop every retained Drawable/Map when the process manager closes. Keeping
+     * icons alive after the UI is gone was the single largest controllable
+     * contributor to the app's resident set on low-RAM devices.
+     */
+    fun releaseCache() {
+        resetCache()
+    }
+
+    fun scan(pm: PackageManager, am: ActivityManager): List<Proc> {
+        val now = System.currentTimeMillis()
+        val jiffies = readJiffies()
+        val elapsedSec = if (prevTimeMs > 0) (now - prevTimeMs) / 1000.0 else 0.0
+        val totalJiffies = jiffies.values.sum()
+        val prevTotal = prevJiffies.values.sum()
+        val totalDelta = (totalJiffies - prevTotal).coerceAtLeast(0).toDouble()
+
+        val table = readProcessTable()
+        val out = ArrayList<Proc>(table.size)
+
+        for (raw in table) {
+            val uid = raw.uid
+            val procName = raw.name
+            val isKernel = procName.startsWith("[")
+            // 关键修正：包名从「完整进程名」解析，而不是拿 uid 去猜。
+            // 共享 uid（system_server / SystemUI / Settings 等共用 uid 1000）下
+            // getPackagesForUid 会返回几十个包，取第一个会让这些进程全部同名、
+            // 被去重合并成一条 —— 这正是"有的进程扫不到 / 系统与用户混在一起"。
+            val pkg = if (isKernel) null else resolvePackage(pm, uid, procName)
+            val meta = if (pkg != null) metaFor(pm, pkg) else null
+
+            // 系统判定：内核线程、系统 uid 域（<10000）、或系统分区应用。
+            // 被用户更新过的系统应用（Chrome / YouTube 等）按用户应用对待，
+            // 更符合"系统程序"的直觉，也不会被误当成系统应用清理。
+            val isSystem = isKernel || uid in 0..9999 || (meta?.system == true)
+
+            val label = when {
+                isKernel -> procName
+                meta != null -> meta.label
+                procName.contains('.') -> procName.substringAfterLast('.')
+                procName.isNotBlank() -> procName
+                else -> "未知进程"
+            }
+
+            val cpu = if (elapsedSec > 0.5 && totalDelta > 0) {
+                val d = (jiffies[raw.pid] ?: 0L) - (prevJiffies[raw.pid] ?: 0L)
+                if (d > 0) ((d.toDouble() / HZ) / elapsedSec * 100.0).toFloat().coerceAtMost(100f) else 0f
+            } else 0f
+
+            out.add(
+                Proc(
+                    pid = raw.pid,
+                    uid = uid,
+                    comm = procName,
+                    processName = if (isKernel) "" else procName,
+                    packageName = pkg,
+                    label = label,
+                    icon = if (pkg != null) iconFor(pm, pkg) else genericIcon(pm),
+                    rssKb = raw.rssKb,
+                    cpu = cpu,
+                    isSystem = isSystem,
+                    oomAdj = oomAdjMap[raw.pid] ?: -1
+                )
+            )
+        }
+
+        prevJiffies = jiffies
+        prevTimeMs = now
+        return out
+    }
+
+    /** 进程表一行：来自 ps，name 为完整进程名（args 首段）或内核 comm。 */
+    private data class RawProc(val pid: Int, val uid: Int, val rssKb: Long, val name: String)
+
+    /**
+     * 读全量进程表。
+     *
+     * 必须用 `args` 而不是 `comm`：内核把 comm 截断到 15 字符，而
+     * ActivityManager.runningAppProcesses 在新系统上只返回本应用自己的进程，
+     * 两者都拿不到进程名时就只能按 uid 猜包名，共享 uid 必然张冠李戴。
+     * 字段名用大写/小写、是否支持 args 各 ROM 不同，因此按优先级回退。
+     */
+    private fun readProcessTable(): List<RawProc> {
+        for (fields in listOf("pid,uid,rss,args", "pid,uid,rss,comm", "pid,uid,rss,name")) {
+            val r = ShellExec.run(arrayOf("ps", "-A", "-o", fields))
+            val list = parseProcessTable(r.stdout)
+            if (list.size >= 3) {
+                lastTableSource = fields.substringAfterLast(',')
+                return list
+            }
+        }
+        lastTableSource = "none"
+        return emptyList()
+    }
+
+    /**
+     * 上一次扫描实际使用的字段（args / comm / name / none），
+     * 供排查"某些 ROM 上字段不支持、进程变少"时使用。
+     */
+    @Volatile
+    var lastTableSource: String = "-"
+        private set
+
+    private fun parseProcessTable(text: String): List<RawProc> {
+        val list = ArrayList<RawProc>(256)
+        for (line in text.lines()) {
+            val t = line.trim()
+            if (t.isEmpty()) continue
+            val parts = t.split(Regex("\\s+"))
+            if (parts.size < 4) continue
+            // 第一列不是数字就是表头，直接跳过（不同 ROM 表头文案不一样）。
+            val pid = parts[0].toIntOrNull() ?: continue
+            val uid = parts[1].toIntOrNull() ?: -1
+            val rss = parts[2].toLongOrNull() ?: 0L
+            var name = parts.drop(3).joinToString(" ").trim()
+            if (name.isEmpty()) continue
+            // args 会带命令行参数，只取第一段作为进程名/可执行路径。
+            val head = name.substringBefore(' ')
+            if (head.isNotEmpty()) name = head
+            list.add(RawProc(pid, uid, rss, name))
+        }
+        return list
+    }
+
+    /**
+     * 从进程名解析所属包名。优先级：
+     *  1. 进程名本身就是包名（com.foo.bar / com.foo.bar:push）
+     *  2. 进程名是包名加后缀（com.foo.bar.bg）→ 逐级去掉末段再试
+     *  3. uid 只唯一对应一个包时才用 uid，共享 uid 一律不猜
+     */
+    private fun resolvePackage(pm: PackageManager, uid: Int, name: String): String? {
+        if (name.isBlank() || name.startsWith("[")) return null
+        val base = name.substringBefore(':')
+        if (isPackageLike(base) && packageExists(pm, base)) return base
+        if (isPackageLike(base)) {
+            var cut = base
+            while (cut.contains('.')) {
+                cut = cut.substringBeforeLast('.')
+                if (packageExists(pm, cut)) return cut
+            }
+        }
+        val byUid = try { pm.getPackagesForUid(uid) } catch (_: Throwable) { null }
+        if (byUid != null && byUid.size == 1) return byUid[0]
+        return null
+    }
+
+    private fun isPackageLike(s: String): Boolean =
+        s.contains('.') && !s.startsWith("/") && !s.contains(' ')
+
+    private fun packageExists(pm: PackageManager, pkg: String): Boolean {
+        pkgExistsCache[pkg]?.let { return it }
+        val ok = try {
+            pm.getPackageInfo(pkg, 0)
+            true
+        } catch (_: Throwable) {
+            false
+        }
+        if (pkgExistsCache.size > 1000) pkgExistsCache.clear()
+        pkgExistsCache[pkg] = ok
+        return ok
+    }
+
+    private fun metaFor(pm: PackageManager, pkg: String): PkgMeta? {
+        metaCache[pkg]?.let { return it }
+        val m = try {
+            val ai = pm.getApplicationInfo(pkg, 0)
+            val updatedSystem = (ai.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
+            val sys = (ai.flags and ApplicationInfo.FLAG_SYSTEM) != 0 && !updatedSystem
+            PkgMeta(ai.loadLabel(pm).toString(), sys)
+        } catch (_: Throwable) {
+            null
+        }
+        if (m != null) {
+            if (metaCache.size > MAX_META_CACHE) metaCache.clear()
+            metaCache[pkg] = m
+        }
+        return m
+    }
+
+    private fun iconFor(pm: PackageManager, pkg: String): Drawable? {
+        iconCache[pkg]?.let { return it }
+        val d = try { pm.getApplicationIcon(pkg) } catch (_: Throwable) { null }
+        if (d != null) iconCache[pkg] = d
+        return d ?: genericIcon(pm)
+    }
+
+    private fun genericIcon(pm: PackageManager): Drawable =
+        genericIcon ?: try {
+            pm.getApplicationIcon("android")
+        } catch (_: Throwable) {
+            android.graphics.drawable.ColorDrawable(android.graphics.Color.parseColor("#607D8B"))
+        }.also { genericIcon = it }
+
+    /**
+     * 批量读取一组进程的独立/共享/PSS 内存，一次 shell 调用完成。
+     * 只在进程页/清理页按需调用，不进入常驻监控循环。
+     * 用 awk 累加 smaps（兼容无 smaps_rollup 的旧内核）：有 rollup 就读 rollup，
+     * 否则回退到 smaps；读不到（权限不足）返回全 0。
+     */
+    fun readBreakdowns(pids: List<Int>): Map<Int, MemBreakdown> {
+        val distinct = pids.distinct()
+        if (distinct.isEmpty()) return emptyMap()
+
+        // 缓存命中：TTL 内的 pid 直接用上次结果，不再读 smaps（来回切页/刷新时提速）。
+        val now = System.currentTimeMillis()
+        val cacheFresh = breakdownCache.isNotEmpty() && now - breakdownCacheAt < BREAKDOWN_TTL_MS
+        val result = HashMap<Int, MemBreakdown>()
+        val missing = ArrayList<Int>()
+        for (pid in distinct) {
+            if (cacheFresh) {
+                breakdownCache[pid]?.let { result[pid] = it; continue }
+            }
+            missing.add(pid)
+        }
+        if (missing.isEmpty()) return result
+
+        // 关键提速：一次 awk 处理整批文件（而非每 pid fork 一个 awk）。
+        // awk 用 FILENAME 提取 pid，FNR==1 时结算上一个文件，全程只启动一个 awk 进程。
+        // 分批 48 个控制命令行长度；优先 smaps_rollup，缺失回退 smaps。
+        for (batch in missing.chunked(48)) {
+            val cmd = StringBuilder()
+            cmd.append("awk '")
+            cmd.append("FNR==1{if(NR>1)printf \"%s %d %d %d %d\\n\",p,rss,pss,pc+pd,sc+sd;")
+            cmd.append("n=split(FILENAME,b,\"/\");p=b[n-1];rss=pss=pc=pd=sc=sd=0} ")
+            cmd.append("/^Rss:/{rss+=\$2} /^Pss:/{pss+=\$2} ")
+            cmd.append("/^Private_Clean:/{pc+=\$2} /^Private_Dirty:/{pd+=\$2} ")
+            cmd.append("/^Shared_Clean:/{sc+=\$2} /^Shared_Dirty:/{sd+=\$2} ")
+            cmd.append("END{if(NR>0)printf \"%s %d %d %d %d\\n\",p,rss,pss,pc+pd,sc+sd}' ")
+            // 只把可读的 smaps_rollup / smaps 路径交给 awk，避免读到权限拒绝的文件。
+            cmd.append("\$(for p in ${batch.joinToString(" ")}; do ")
+            cmd.append("f=/proc/\$p/smaps_rollup; [ -r \"\$f\" ] || f=/proc/\$p/smaps; [ -r \"\$f\" ] && printf \"%s \" \"\$f\"; done) 2>/dev/null")
+            val r = ShellExec.run(arrayOf("sh", "-c", cmd.toString()))
+            for (line in r.stdout.lines()) {
+                val parts = line.trim().split(Regex("\\s+"))
+                if (parts.size < 5) continue
+                val pid = parts[0].toIntOrNull() ?: continue
+                val bd = MemBreakdown(
+                    rssKb = parts[1].toLongOrNull() ?: 0L,
+                    pssKb = parts[2].toLongOrNull() ?: 0L,
+                    privateKb = parts[3].toLongOrNull() ?: 0L,
+                    sharedKb = parts[4].toLongOrNull() ?: 0L,
+                    valid = true
+                )
+                result[pid] = bd
+            }
+        }
+        // 合并进缓存：上次缓存的项 + 本次新读到的项，整体刷新时间戳。
+        val merged = HashMap(breakdownCache)
+        merged.putAll(result)
+        breakdownCache = merged
+        breakdownCacheAt = System.currentTimeMillis()
+        return result
+    }
+
+    /**
+     * 给一批 Proc 填充内存细分（原地返回新列表，Proc 是不可变 data class）。
+     *
+     * 读到 smaps 时，用同源同刻的 smaps Rss 覆盖 ps 的 rss："总/独立/共享/PSS"
+     * 因此来自同一次读取，数字自洽；仅当 smaps Rss 异常偏小（<ps 的一半，说明
+     * 因权限只覆盖到部分映射）才保留 ps 值，避免"总内存"倒退。
+     */
+    fun withBreakdowns(procs: List<Proc>): List<Proc> {
+        if (procs.isEmpty()) return procs
+        val map = try {
+            readBreakdowns(procs.map { it.pid })
+        } catch (_: Throwable) {
+            // 细分内存是增强项，任何失败都不能影响进程列表本身
+            emptyMap()
+        }
+        return procs.map { p ->
+            val bd = map[p.pid]
+            if (bd != null && bd.valid) {
+                val authoritativeRss = if (bd.rssKb >= p.rssKb / 2) bd.rssKb else p.rssKb
+                p.copy(rssKb = authoritativeRss, breakdown = bd)
+            } else p
+        }
+    }
+
+    /** Read utime+stime (jiffies) and oom_score_adj for every process in one shell call. */
+    private fun readJiffies(): Map<Int, Long> {
+        val cmd = "for d in /proc/[0-9]*; do p=\${d##*/}; " +
+                "IFS= read -r line < \"\$d/stat\" 2>/dev/null || continue; " +
+                "rest=\${line#*) }; set -- \$rest; " +
+                "a=\$(cat \"\$d/oom_score_adj\" 2>/dev/null); " +
+                "echo \"\$p \$(( \${12:-0} + \${13:-0} )) \${a:-x}\"; done"
+        val map = mutableMapOf<Int, Long>()
+        val adj = mutableMapOf<Int, Int>()
+        val r = ShellExec.run(arrayOf("sh", "-c", cmd))
+        for (line in r.stdout.lines()) {
+            val p = line.trim().split(Regex("\\s+"))
+            if (p.size >= 2) {
+                val pid = p[0].toIntOrNull() ?: continue
+                map[pid] = p[1].toLongOrNull() ?: 0L
+                if (p.size >= 3) p[2].toIntOrNull()?.let { adj[pid] = it }
+            }
+        }
+        oomAdjMap = adj
+        return map
+    }
+
+    /**
+     * oom_score_adj >= 900 means the process is in the cached/empty LRU bucket
+     * (Android's CACHED_APP_MIN_ADJ = 900). These are "redundant" processes that
+     * can be reclaimed at any time — the ideal set for a safe mass clean-up.
+     */
+    fun isRedundant(p: Proc): Boolean = p.oomAdj >= 900
+
+    /**
+     * Best-effort current foreground package via dumpsys (works under Shizuku).
+     *
+     * Cleaning must NEVER force-stop the app the user is actively looking at:
+     * that kills the app, the system switches to the next task, and the user
+     * gets "kicked out" — often onto this app's own main screen. Detecting the
+     * foreground package lets us exclude it from every candidate list.
+     */
+    private var fgCache: String? = null
+    private var fgCacheAt = 0L
+
+    fun foregroundPackage(ignoreCache: Boolean = false): String? {
+        val now = System.currentTimeMillis()
+        // 3s cache: preview and clean happen within the same user action, so a
+        // cached hit avoids running the (slow) dumpsys twice. 临时保活必须锁定
+        // "此刻"的前台，调用方传 ignoreCache=true 绕过缓存，避免拿到旧应用。
+        if (!ignoreCache) fgCache?.let { if (now - fgCacheAt < 3000L) return it }
+        val a = ShellExec.run(arrayOf("sh", "-c",
+            "dumpsys activity activities 2>/dev/null | grep -E 'mResumedActivity|topResumedActivity|mFocusedActivity' | head -n 1"))
+        var pkg = parsePkg(a.stdout)
+        if (pkg == null) {
+            val w = ShellExec.run(arrayOf("sh", "-c",
+                "dumpsys window 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' | head -n 1"))
+            pkg = parsePkg(w.stdout)
+        }
+        fgCache = pkg
+        fgCacheAt = now
+        return pkg
+    }
+
+    private fun parsePkg(s: String): String? {
+        if (s.isBlank()) return null
+        Regex("""\bu\d+\s+([A-Za-z0-9_.]+)/""").find(s)?.let { return it.groupValues[1] }
+        return Regex("""\su\d+\s+([A-Za-z0-9_.]+)""").find(s)?.groupValues?.get(1)
+    }
+
+    /** Detailed information for one PID, read on demand when the user taps a row. */
+    fun detail(pid: Int): Detail {
+        val script = "echo \"NAME=\$(sed -n 's/^Name:[[:space:]]*//p' /proc/$pid/status 2>/dev/null)\"; " +
+                "echo \"STATE=\$(sed -n 's/^State:[[:space:]]*//p' /proc/$pid/status 2>/dev/null)\"; " +
+                "echo \"THREADS=\$(sed -n 's/^Threads:[[:space:]]*//p' /proc/$pid/status 2>/dev/null)\"; " +
+                "echo \"NICE=\$(awk '{print \$19}' /proc/$pid/stat 2>/dev/null)\"; " +
+                "echo \"CMDLINE=\$(tr '\\0' ' ' < /proc/$pid/cmdline 2>/dev/null)\"; " +
+                "echo \"EXE=\$(readlink /proc/$pid/exe 2>/dev/null)\""
+        val r = ShellExec.run(arrayOf("sh", "-c", script))
+        val map = mutableMapOf<String, String>()
+        for (line in r.stdout.lines()) {
+            val i = line.indexOf('=')
+            if (i > 0) map[line.substring(0, i)] = line.substring(i + 1).trim()
+        }
+        return Detail(
+            name = map["NAME"] ?: "",
+            state = map["STATE"] ?: "",
+            threads = map["THREADS"] ?: "",
+            nice = map["NICE"] ?: "",
+            cmdline = map["CMDLINE"]?.trim() ?: "",
+            exe = map["EXE"] ?: ""
+        )
+    }
+}

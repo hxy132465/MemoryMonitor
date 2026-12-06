@@ -1,0 +1,610 @@
+package dev.memorymonitor
+
+import android.app.ActivityManager
+import android.app.AlertDialog
+import android.graphics.Color
+import android.graphics.Typeface
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.text.Editable
+import android.text.TextUtils
+import android.text.TextWatcher
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
+import android.widget.BaseAdapter
+import android.widget.Button
+import android.widget.EditText
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ListView
+import android.widget.ScrollView
+import android.widget.Spinner
+import android.widget.TextView
+import android.widget.Toast
+
+/**
+ * 「全部进程」标签页：搜索、排序/种类下拉、进程列表、详情、结束单个进程。
+ *
+ * 从原来的 ProcessListActivity 拆出，避免单文件过长；页面外壳
+ * （标签切换、Shizuku 授权回调）由 [ProcessListActivity] 负责。
+ * 低占用：只在进入/手动刷新时扫描，无常驻定时器。
+ */
+class AllProcessView(private val host: ProcessListActivity) : LinearLayout(host) {
+
+    private val handler = Handler(Looper.getMainLooper())
+
+    private lateinit var tvMode: TextView
+    private lateinit var tvSummary: TextView
+    private lateinit var listView: ListView
+    private lateinit var etSearch: EditText
+    private lateinit var btnRefresh: Button
+
+    private var processes = listOf<ProcScanner.Proc>()
+    private var shown = listOf<ProcScanner.Proc>()   // current filtered/sorted view
+    private var maxRssKb = 1L                        // for memory bar scaling
+    private var sortMode = 0          // 0 memory, 1 cpu, 2 name
+    private var filterMode = 0        // 0 all, 1 user apps, 2 system
+    private var query = ""
+    private var refreshing = false
+    // 一次扫描是否真正结束。用于区分「扫描中」和「扫描完成但拿到 0 个进程」——
+    // 后者在受限 ROM / 无 Shizuku 时很常见，不能永远显示「正在读取进程…」。
+    private var scanDone = false
+    // Foreground package, fetched off the UI thread during refresh().
+    private var foregroundPkg: String? = null
+    private var loadedOnce = false
+
+    private val sortLabels = arrayOf("按内存排序", "按 CPU 排序", "按名称排序")
+    private val filterLabels = arrayOf("全部进程", "用户应用", "系统进程", "大内存 >50MB")
+
+    private val listAdapter = object : BaseAdapter() {
+        override fun getCount(): Int = shown.size
+        override fun getItem(position: Int): Any = shown[position]
+        override fun getItemId(position: Int): Long = shown[position].pid.toLong()
+
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
+            val p = shown[position]
+            val row: View
+            val h: Holder
+            if (convertView is LinearLayout && convertView.tag is Holder) {
+                row = convertView
+                h = row.tag as Holder
+            } else {
+                h = Holder(host)
+                row = h.root
+                row.tag = h
+            }
+            h.icon.setImageDrawable(p.icon)
+            h.name.text = p.label
+            // 明确标出系统/用户，避免"看着像用户应用却被归到系统"的困惑
+            val kind = if (p.isSystem) "系统" else "用户"
+            h.sub.text = "$kind · ${p.identifier} · PID ${p.pid} · CPU ${String.format("%.1f%%", p.cpu)}"
+            h.mem.text = "总 ${MemoryReader.formatKb(p.rssKb)}"
+            h.privateMem.text = "独 ${detailMem(p, p.breakdown.privateKb)}"
+            h.sharedMem.text = "享 ${detailMem(p, p.breakdown.sharedKb)}"
+            // Memory bar: two weight-based views, foreground takes the ratio.
+            val ratio = (p.rssKb.toFloat() / maxRssKb.coerceAtLeast(1)).coerceIn(0f, 1f)
+            h.barFill.layoutParams = LayoutParams(0, h.barHeight, ratio.coerceAtLeast(0.001f))
+            h.barRest.layoutParams = LayoutParams(0, h.barHeight, (1f - ratio).coerceAtLeast(0.001f))
+            h.barFill.setBackgroundColor(memColor(p))
+            h.root.setOnClickListener { showDetail(p) }
+            return row
+        }
+    }
+
+    init {
+        orientation = VERTICAL
+        setBackgroundColor(Color.parseColor("#F5F5F5"))
+        build()
+        renderList()
+    }
+
+    // ---- 布局 ----
+
+    private fun build() {
+        val dp = resources.displayMetrics.density
+        fun px(v: Int) = (v * dp).toInt()
+
+        tvMode = TextView(host).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(Color.WHITE)
+            setPadding(px(12), px(8), px(12), px(8))
+        }
+        addView(tvMode, LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+
+        etSearch = EditText(host).apply {
+            hint = "搜索进程名 / 包名 / PID"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setSingleLine(true)
+            setPadding(px(12), px(10), px(12), px(10))
+            setBackgroundColor(Color.WHITE)
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun afterTextChanged(s: Editable?) {
+                    query = s?.toString()?.trim().orEmpty()
+                    renderList()
+                }
+            })
+        }
+        addView(etSearch, LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+
+        // 排序 + 种类：下拉列表，默认「全部进程」，打开即显示全部。
+        val row1 = LinearLayout(host).apply {
+            orientation = HORIZONTAL
+            setPadding(px(10), px(6), px(10), 0)
+        }
+        val spSort = dropdown(sortLabels, sortMode) { position ->
+            sortMode = position
+            renderList()
+        }
+        val spFilter = dropdown(filterLabels, filterMode) { position ->
+            filterMode = position
+            renderList()
+        }
+        row1.addView(spSort, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+        (spSort.layoutParams as LayoutParams).rightMargin = px(6)
+        row1.addView(spFilter, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+        addView(row1, LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+
+        // 操作行：批量清理（进清理标签）、刷新、授权。
+        val row2 = LinearLayout(host).apply {
+            orientation = HORIZONTAL
+            setPadding(px(10), px(6), px(10), px(8))
+        }
+        val btnBatchClean = button("批量清理").apply {
+            setTextColor(Color.WHITE)
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(Color.parseColor("#6A1B9A"))
+                cornerRadius = px(6).toFloat()
+            }
+        }
+        btnRefresh = button("刷新")
+        val btnAuth = button("Shizuku 授权")
+        btnBatchClean.setOnClickListener { host.showCleanTab() }
+        btnRefresh.setOnClickListener { refresh(forceRefresh = true) }
+        btnAuth.setOnClickListener { host.requestShizuku() }
+        row2.addView(btnBatchClean, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1.5f))
+        row2.addView(btnRefresh, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+        row2.addView(btnAuth, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+        addView(row2, LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+
+        tvSummary = TextView(host).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(Color.parseColor("#616161"))
+            setPadding(px(14), px(4), px(14), px(8))
+            // 长按看扫描诊断：进程总数、系统/用户数、实际用的 ps 字段、授权状态。
+            // 逐项数不对时，这一条能直接判断是权限问题还是解析回退问题。
+            setOnLongClickListener {
+                val sys = processes.count { it.isSystem }
+                val withPkg = processes.count { !it.packageName.isNullOrBlank() }
+                Toast.makeText(
+                    host,
+                    "进程 ${processes.size}（系统 $sys / 用户 ${processes.size - sys}）\n" +
+                            "解析到包名 $withPkg 个\n" +
+                            "ps 字段：${ProcScanner.lastTableSource}\n" +
+                            "Shizuku：${if (ShellExec.isAuthorized()) "已授权" else "未授权"}",
+                    Toast.LENGTH_LONG
+                ).show()
+                true
+            }
+        }
+        addView(tvSummary, LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+
+        listView = ListView(host).apply {
+            dividerHeight = 1
+            setDivider(android.graphics.drawable.ColorDrawable(Color.parseColor("#E0E0E0")))
+            cacheColorHint = Color.TRANSPARENT
+            adapter = listAdapter
+        }
+        addView(listView, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
+    }
+
+    private fun button(text: String) = Button(host).apply {
+        this.text = text
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        isAllCaps = false
+    }
+
+    private fun dropdown(items: Array<String>, initial: Int, onPick: (Int) -> Unit): Spinner {
+        val sp = Spinner(host)
+        sp.adapter = object : ArrayAdapter<String>(host, android.R.layout.simple_spinner_item, items) {
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val v = super.getView(position, convertView, parent) as TextView
+                v.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                v.setTextColor(Color.parseColor("#37474F"))
+                v.setPadding(dp(4), dp(9), dp(4), dp(9))
+                v.maxLines = 1
+                v.ellipsize = TextUtils.TruncateAt.END
+                return v
+            }
+
+            override fun getDropDownView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val v = super.getDropDownView(position, convertView, parent) as TextView
+                v.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                v.setTextColor(Color.parseColor("#212121"))
+                v.setPadding(dp(16), dp(13), dp(16), dp(13))
+                return v
+            }
+        }
+        sp.setSelection(initial, false)
+        sp.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                onPick(position)
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+        return sp
+    }
+
+    // ---- 数据 ----
+
+    /** 首次显示时才扫描；之后切回本标签直接复用现有列表。 */
+    fun onShown() {
+        if (!loadedOnce) refresh()
+    }
+
+    fun refresh(forceRefresh: Boolean = false) {
+        if (refreshing) return
+        refreshing = true
+        scanDone = false
+        btnRefresh.isEnabled = false
+        loadedOnce = true
+        if (forceRefresh) ProcScanner.invalidateSnapshot()
+        val authorized = ShellExec.isAuthorized()
+        tvMode.text = if (authorized) {
+            val root = ProcessKiller.shizukuIsRoot()
+            "● Shizuku ${if (root) "Root" else "ADB"} 模式 —— 可查看/结束全部进程"
+        } else {
+            "● 普通模式 —— 仅部分进程 · 授权后可查看/结束全部"
+        }
+        tvMode.setBackgroundColor(Color.parseColor(if (authorized) "#2E7D32" else "#EF6C00"))
+
+        Thread {
+            try {
+                val am = host.getSystemService(ActivityManager::class.java)
+                if (am == null) {
+                    handler.post {
+                        if (host.isFinishing || host.isDestroyed) return@post
+                        tvSummary.text = "无法获取系统服务：请重启应用后重试"
+                    }
+                    return@Thread
+                }
+                val fg = ProcScanner.foregroundPackage()
+                val scanned = ProcScanner.scan(host.packageManager, am)
+                handler.post {
+                    if (host.isFinishing || host.isDestroyed) return@post
+                    foregroundPkg = fg
+                    processes = scanned
+                    scanDone = true
+                    renderList()
+                }
+                val enriched = ProcScanner.withBreakdowns(scanned)
+                ProcScanner.publishSnapshot(enriched)
+                handler.post {
+                    if (host.isFinishing || host.isDestroyed) return@post
+                    processes = enriched
+                    scanDone = true
+                    renderList()
+                }
+            } catch (t: Throwable) {
+                handler.post {
+                    if (host.isFinishing || host.isDestroyed) return@post
+                    scanDone = true
+                    renderList()
+                    if (processes.isEmpty()) {
+                        tvSummary.text = "未读到进程：请点「刷新」，或先完成 Shizuku 授权"
+                    }
+                }
+            } finally {
+                // 无论成功/失败/提前返回，都必须复位刷新态，否则按钮永久灰掉、页面卡死。
+                handler.post {
+                    if (host.isFinishing || host.isDestroyed) return@post
+                    refreshing = false
+                    scanDone = true
+                    btnRefresh.isEnabled = true
+                    renderList()
+                }
+            }
+        }.start()
+    }
+
+    private fun visibleProcesses(): List<ProcScanner.Proc> {
+        val filtered = processes.filter { p ->
+            val modeOk = when (filterMode) {
+                1 -> !p.isSystem
+                2 -> p.isSystem
+                3 -> p.rssKb >= 50 * 1024
+                else -> true
+            }
+            val q = query
+            val textOk = q.isEmpty() || p.label.contains(q, true) ||
+                    (p.packageName ?: "").contains(q, true) ||
+                    p.processName.contains(q, true) ||
+                    p.comm.contains(q, true) ||
+                    p.pid.toString() == q
+            modeOk && textOk
+        }
+        return when (sortMode) {
+            0 -> filtered.sortedByDescending { it.rssKb }
+            1 -> filtered.sortedByDescending { it.cpu }
+            else -> filtered.sortedBy { it.label.lowercase() }
+        }
+    }
+
+    private fun renderList() {
+        shown = visibleProcesses()
+        maxRssKb = shown.maxOfOrNull { it.rssKb } ?: 1L
+        tvSummary.text = if (processes.isEmpty()) {
+            if (scanDone) {
+                "未读到进程：普通模式权限受限，请授权 Shizuku 后点「刷新」"
+            } else {
+                "正在读取进程…"
+            }
+        } else {
+            val sysCount = processes.count { it.isSystem }
+            val userCount = processes.size - sysCount
+            "显示 ${shown.size} / ${processes.size} 个进程（系统 $sysCount · 用户 $userCount）· 点击查看详情"
+        }
+        listAdapter.notifyDataSetChanged()
+    }
+
+    // ---- 详情 / 结束 ----
+
+    private fun showDetail(p: ProcScanner.Proc) {
+        val dp = resources.displayMetrics.density
+        fun px(v: Int) = (v * dp).toInt()
+
+        Thread {
+            val d = ProcScanner.detail(p.pid)
+            handler.post {
+                if (host.isFinishing || host.isDestroyed) return@post
+                val scroll = ScrollView(host)
+                val box = LinearLayout(host).apply {
+                    orientation = VERTICAL
+                    setPadding(px(20), px(16), px(20), px(8))
+                }
+
+                val header = LinearLayout(host).apply {
+                    orientation = HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                val iv = ImageView(host).apply {
+                    setImageDrawable(p.icon)
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                }
+                header.addView(iv, LayoutParams(px(48), px(48)))
+                val titleBox = LinearLayout(host).apply { orientation = VERTICAL }
+                titleBox.addView(TextView(host).apply {
+                    text = p.label
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+                    setTextColor(Color.parseColor("#212121"))
+                    typeface = Typeface.DEFAULT_BOLD
+                })
+                titleBox.addView(TextView(host).apply {
+                    text = "${if (p.isSystem) "系统进程" else "用户应用"} · UID ${p.uid}"
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    setTextColor(Color.parseColor("#757575"))
+                })
+                header.addView(titleBox, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+                box.addView(header)
+
+                val rows = listOf(
+                    "包名" to (p.packageName ?: "—"),
+                    "进程名" to p.processName.ifBlank { p.comm },
+                    "PID" to p.pid.toString(),
+                    "内存 (RSS)" to MemoryReader.formatKb(p.rssKb),
+                    "独立内存 (USS)" to detailMem(p, p.breakdown.privateKb),
+                    "共享内存 (Shared)" to detailMem(p, p.breakdown.sharedKb),
+                    "比例分摊 (PSS)" to detailMem(p, p.breakdown.pssKb),
+                    "CPU 占用" to String.format("%.1f%%", p.cpu),
+                    "内核名称" to p.comm,
+                    "线程数" to d.threads.ifBlank { "—" },
+                    "优先级 (nice)" to d.nice.ifBlank { "—" },
+                    "状态" to d.state.ifBlank { "—" },
+                    "可执行文件" to d.exe.ifBlank { "—" },
+                    "启动命令" to d.cmdline.ifBlank { "—" }
+                )
+                for ((k, v) in rows) {
+                    val r = LinearLayout(host).apply {
+                        orientation = HORIZONTAL
+                        setPadding(0, px(9), 0, px(9))
+                    }
+                    r.addView(TextView(host).apply {
+                        text = k
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                        setTextColor(Color.parseColor("#757575"))
+                    }, LayoutParams(px(90), LayoutParams.WRAP_CONTENT))
+                    r.addView(TextView(host).apply {
+                        text = v
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                        setTextColor(Color.parseColor("#212121"))
+                    }, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+                    box.addView(r)
+                }
+                scroll.addView(box)
+
+                AlertDialog.Builder(host)
+                    .setTitle("进程详情")
+                    .setView(scroll)
+                    .setNeutralButton("临时保活") { _, _ -> keepAlive(p) }
+                    .setPositiveButton("结束进程") { _, _ -> confirmKill(p) }
+                    .setNegativeButton("关闭", null)
+                    .show()
+            }
+        }.start()
+    }
+
+    private fun confirmKill(p: ProcScanner.Proc) {
+        if (!ShellExec.isAuthorized()) {
+            Toast.makeText(host, "结束进程需要 Shizuku 授权", Toast.LENGTH_LONG).show()
+            return
+        }
+        val reason = ProcessKiller.protectionReason(p, android.os.Process.myPid())
+        if (reason != null) {
+            Toast.makeText(host, "为安全起见，不能结束：$reason", Toast.LENGTH_LONG).show()
+            return
+        }
+        val pkg = p.packageName
+        val hint = if (!pkg.isNullOrBlank()) {
+            "将通过 am force-stop 强制停止「${p.label}」($pkg)，该应用的所有进程都会被结束。"
+        } else {
+            "将通过 kill -9 结束「${p.label}」(PID ${p.pid})。无包名进程仅在 Shizuku Root 模式下可结束。"
+        }
+        AlertDialog.Builder(host)
+            .setTitle("结束进程")
+            .setMessage("$hint\n\n系统核心进程、桌面、Shizuku 与自身已受保护；其余系统应用可结束但可能被系统自动重建。未保存的数据可能丢失，确定继续？")
+            .setPositiveButton("结束") { _, _ -> killAndRefresh(listOf(p)) }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    /**
+     * 对选中的应用临时保活（默认 30 分钟）。
+     * 与悬浮窗的「保护当前应用」走同一套 [ForegroundKeepAlive] 逻辑，
+     * 差别只是目标来自用户手选的进程而不是前台包。
+     */
+    private fun keepAlive(p: ProcScanner.Proc) {
+        val pkg = p.packageName
+        if (pkg.isNullOrBlank()) {
+            Toast.makeText(host, "无包名的原生进程无法保活", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (!ShellExec.isAuthorized()) {
+            Toast.makeText(host, "保活需要 Shizuku 授权", Toast.LENGTH_LONG).show()
+            return
+        }
+        if (pkg == host.packageName) {
+            Toast.makeText(host, "不能保护本应用自身", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val cur = ForegroundKeepAlive.active(host)
+        if (cur != null && cur.pkg == pkg) {
+            Toast.makeText(
+                host,
+                "已在保活中：剩 ${ForegroundKeepAlive.remainingText(cur)}（在悬浮窗或首页可取消）",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+        Toast.makeText(host, "正在保活 ${p.label}…", Toast.LENGTH_SHORT).show()
+        Thread {
+            val r = ForegroundKeepAlive.protect(
+                host, pkg, p.label, ForegroundKeepAlive.DEFAULT_MINUTES
+            )
+            handler.post {
+                if (host.isFinishing) return@post
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1 && host.isDestroyed) return@post
+                Toast.makeText(host, r.message, Toast.LENGTH_LONG).show()
+            }
+        }.start()
+    }
+
+    private fun killAndRefresh(targets: List<ProcScanner.Proc>) {
+        Thread {
+            val outcomes = targets.map { it to ProcessKiller.kill(it) }
+            val okCount = outcomes.count { it.second.success }
+            val detail = outcomes.filter { !it.second.success }
+                .joinToString("\n") { "${it.first.label}: ${it.second.detail}" }
+            handler.post {
+                if (host.isFinishing || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1 && host.isDestroyed)) return@post
+                val toast = if (detail.isBlank()) {
+                    "已成功结束 $okCount / ${targets.size} 个进程"
+                } else {
+                    "成功 $okCount / ${targets.size} 个；失败：\n$detail"
+                }
+                Toast.makeText(host, toast, Toast.LENGTH_LONG).show()
+                ProcScanner.resetCache()
+                refresh()
+            }
+        }.start()
+    }
+
+    // ---- 小工具 ----
+
+    private fun detailMem(p: ProcScanner.Proc, kb: Long): String =
+        if (!p.breakdown.valid) "—" else MemoryReader.formatKb(kb)
+
+    private fun memColor(p: ProcScanner.Proc): Int = when {
+        p.rssKb > 300 * 1024 -> Color.parseColor("#EF5350")
+        p.rssKb > 150 * 1024 -> Color.parseColor("#FFA726")
+        else -> Color.parseColor("#66BB6A")
+    }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    /** 列表行复用容器。 */
+    private class Holder(ctx: android.content.Context) {
+        val dp = ctx.resources.displayMetrics.density
+        fun px(v: Int) = (v * dp).toInt()
+
+        val root = LinearLayout(ctx).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(px(12), px(8), px(12), px(8))
+            setBackgroundColor(Color.WHITE)
+        }
+        val icon = ImageView(ctx).apply { scaleType = ImageView.ScaleType.FIT_CENTER }
+        val name = TextView(ctx).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextColor(Color.parseColor("#212121"))
+            typeface = Typeface.DEFAULT_BOLD
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        val sub = TextView(ctx).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            setTextColor(Color.parseColor("#8A8A8A"))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        val mem = TextView(ctx).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(Color.parseColor("#2E7D32"))
+            gravity = Gravity.END
+        }
+        val privateMem = TextView(ctx).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            setTextColor(Color.parseColor("#1565C0"))
+            gravity = Gravity.END
+        }
+        val sharedMem = TextView(ctx).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            setTextColor(Color.parseColor("#6A1B9A"))
+            gravity = Gravity.END
+        }
+        val barFill = View(ctx)
+        val barRest = View(ctx).apply { setBackgroundColor(Color.parseColor("#E8E8E8")) }
+        val barHeight = px(3)
+
+        init {
+            root.addView(icon, LinearLayout.LayoutParams(px(30), px(30)))
+            val mid = LinearLayout(ctx).apply {
+                orientation = VERTICAL
+                addView(name)
+                addView(sub)
+                val bar = LinearLayout(ctx).apply {
+                    orientation = HORIZONTAL
+                    setPadding(0, px(3), 0, 0)
+                    addView(barFill, LinearLayout.LayoutParams(0, barHeight, 0.001f))
+                    addView(barRest, LinearLayout.LayoutParams(0, barHeight, 0.999f))
+                }
+                addView(bar, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, barHeight + px(3)))
+            }
+            root.addView(mid, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            val right = LinearLayout(ctx).apply {
+                orientation = VERTICAL
+                gravity = Gravity.END
+                addView(mem)
+                addView(privateMem)
+                addView(sharedMem)
+            }
+            root.addView(right, LinearLayout.LayoutParams(px(96), LinearLayout.LayoutParams.WRAP_CONTENT))
+        }
+    }
+}

@@ -1,0 +1,30 @@
+# 签名密钥（公开仓库严禁提交，泄露私钥可被冒名签名）
+*.jks
+*.keystore
+*.p12
+*.pem
+
+# 本机 SDK 路径
+local.properties
+
+# 构建产物
+build/
+*/build/
+.gradle/
+.kotlin/
+*.apk
+*.idsig
+*.aab
+
+# IDE
+.idea/
+*.iml
+.gradle-app.setting
+
+# 内部数据与备份
+.ai-memory/
+_backup/
+
+# 系统
+.DS_Store
+Thumbs.db

@@ -1,0 +1,891 @@
+package dev.memorymonitor
+
+import android.content.Context
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.text.TextUtils
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.widget.CheckBox
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import kotlin.math.abs
+
+/**
+ * The draggable overlay. Built entirely from framework views to keep memory low.
+ * All visual settings (size, opacity, bar, position) can be re-applied at runtime
+ * via [applySettings] without recreating the window.
+ *
+ * 清理功能就地内嵌：点「⚡清理进程」在展开面板里勾选 + 清理，不跳转任何页面。
+ * 列表 View 固定上限复用、扫描/清理只在用户主动触发时于短生命周期线程执行，
+ * 不新增常驻服务或定时器，保持低占用。
+ */
+class FloatingWindow(
+    private val context: Context,
+    private val onClose: () -> Unit
+) {
+    private val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+    private val prefs = Prefs(context)
+    private val handler = Handler(Looper.getMainLooper())
+
+    private var root: LinearLayout? = null
+    private var tvPercent: TextView? = null
+    private var tvSummary: TextView? = null
+    private var bar: ProgressBar? = null
+    private var detailBox: LinearLayout? = null
+    private var tvDetail: TextView? = null
+    private var btnClean: TextView? = null
+    private var btnProtect: TextView? = null
+    private var lastProtectText = ""
+    private var expanded = false
+    private var added = false
+    private var lastInfo: MemInfo? = null
+    private var lastPercent = -1
+    private var lastSummary = ""
+    private var lastDetail = ""
+
+    // ---- 就地清理面板 ----
+    private var cleanPanel: LinearLayout? = null
+    private var tvCleanStatus: TextView? = null
+    private var listBox: LinearLayout? = null
+    private var tvCleanStats: TextView? = null
+    private var btnSelectAll: TextView? = null
+    private var btnRefreshClean: TextView? = null
+    private var cbRemember: CheckBox? = null
+    private var btnDoClean: TextView? = null
+
+    private val cleanRows = mutableListOf<CleanRow>()
+    private var cleanItems = listOf<ProcScanner.Proc>()
+    private val selection = mutableMapOf<String, Boolean>()
+    private var cleanPanelVisible = false
+    private var scanning = false
+    private var cleaning = false
+    // 上次成功扫描候选的时刻：面板反复展开/收起、短时间重复点击时直接复用，
+    // 不再每次都跑一遍扫描（用户看到的"点清理就重新加载"就是这个）。
+    private var cleanScannedAt = 0L
+    // 代际号：清理后自增，让仍在途的旧扫描结果自动作废，不会把已清理项刷回来。
+    private var cleanGeneration = 0
+
+    private val params = WindowManager.LayoutParams().apply {
+        type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        else
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_PHONE
+        flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+        format = PixelFormat.TRANSLUCENT
+        gravity = Gravity.TOP or Gravity.START
+        width = WindowManager.LayoutParams.WRAP_CONTENT
+        height = WindowManager.LayoutParams.WRAP_CONTENT
+    }
+
+    fun show() {
+        if (added) return
+        root = buildView()
+        // Initial expand state comes from the preference, set ONCE here.
+        expanded = prefs.defaultExpanded
+        try {
+            wm.addView(root, params)
+            added = true
+            applySettings()
+        } catch (_: Exception) {
+            root = null
+        }
+    }
+
+    fun hide() {
+        if (!added) return
+        handler.removeCallbacksAndMessages(null)
+        scanning = false
+        cleaning = false
+        try {
+            root?.let { wm.removeView(it) }
+        } catch (_: Exception) {
+        }
+        added = false
+        clearRefs()
+    }
+
+    private fun clearRefs() {
+        root = null
+        tvPercent = null
+        tvSummary = null
+        bar = null
+        detailBox = null
+        tvDetail = null
+        btnClean = null
+        btnProtect = null
+        lastProtectText = ""
+        cleanPanel = null
+        tvCleanStatus = null
+        listBox = null
+        tvCleanStats = null
+        btnSelectAll = null
+        btnRefreshClean = null
+        cbRemember = null
+        btnDoClean = null
+        cleanRows.clear()
+        cleanItems = emptyList()
+        selection.clear()
+        cleanPanelVisible = false
+        lastInfo = null
+        lastPercent = -1
+        lastSummary = ""
+        lastDetail = ""
+    }
+
+    fun isShowing(): Boolean = added
+
+    /** Re-read all preferences and apply them to the live overlay immediately. */
+    fun applySettings() {
+        if (!added) return
+        val scale = prefs.windowScale / 100f
+        val padding = (10 * scale).toInt()
+
+        // Background with configurable opacity
+        val alpha = (prefs.opacity.coerceIn(20, 100) * 255 / 100)
+        val bgColor = Color.argb(alpha, 32, 32, 32)
+        root?.background = GradientDrawable().apply {
+            setColor(bgColor)
+            cornerRadius = dp((14 * scale).toInt()).toFloat()
+            setStroke(dp(1), Color.parseColor("#33FFFFFF"))
+        }
+        root?.setPadding(padding, dp((8 * scale).toInt()), padding, dp((8 * scale).toInt()))
+
+        // Font sizes
+        tvPercent?.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 20f * scale)
+        tvSummary?.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f * scale)
+        tvSummary?.setPadding(dp((8 * scale).toInt()), 0, dp((20 * scale).toInt()), 0)
+        tvDetail?.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f * scale)
+        tvDetail?.setLineSpacing(dp((2 * scale).toInt()).toFloat(), 1f)
+
+        // Progress bar visibility + height + tint
+        bar?.visibility = if (prefs.showBar) View.VISIBLE else View.GONE
+        val barLp = bar?.layoutParams as? LinearLayout.LayoutParams
+        barLp?.height = dp((6 * scale).toInt())
+        bar?.layoutParams = barLp
+        tintBar(if (lastPercent >= prefs.warnThreshold) COLOR_HIGH else COLOR_OK)
+
+        // Keep the CURRENT expanded state — do NOT reset it from defaultExpanded
+        // here. Resetting it used to collapse the panel (and re-scan, wiping the
+        // clean result) every time any setting was re-applied.
+        detailBox?.visibility = if (expanded) View.VISIBLE else View.GONE
+        lastDetail = "" // force detail re-render
+
+        // Re-dock after layout settles so size/expand changes keep the window on screen.
+        root?.post { applyPosition() }
+        lastPercent = -1 // force percent color re-render
+
+    }
+
+    /** Compute x/y from the docking preset, or restore the remembered custom position. */
+    private fun applyPosition() {
+        if (!added) return
+        val screen = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            wm.currentWindowMetrics.bounds
+        } else {
+            @Suppress("DEPRECATION")
+            val dm = android.util.DisplayMetrics()
+            @Suppress("DEPRECATION")
+            wm.defaultDisplay.getMetrics(dm)
+            android.graphics.Rect(0, 0, dm.widthPixels, dm.heightPixels)
+        }
+        val w = root?.width?.takeIf { it > 0 }?.let { it } ?: dp(150)
+        val h = root?.height?.takeIf { it > 0 }?.let { it } ?: dp(70)
+        val margin = dp(12)
+
+        // Clamp helper: keep the window inside the screen.
+        fun clampX(x: Int) = x.coerceIn(0, (screen.width() - w - margin).coerceAtLeast(0))
+        fun clampY(y: Int) = y.coerceIn(dp(48), (screen.height() - h - margin).coerceAtLeast(dp(48)))
+
+        when (prefs.positionPreset) {
+            Prefs.PRESET_TOP_LEFT -> {
+                params.gravity = Gravity.TOP or Gravity.START
+                params.x = clampX(margin)
+                params.y = dp(90)
+            }
+            Prefs.PRESET_TOP_RIGHT -> {
+                params.gravity = Gravity.TOP or Gravity.START
+                params.x = clampX(screen.width() - w - margin)
+                params.y = dp(90)
+            }
+            Prefs.PRESET_BOTTOM_LEFT -> {
+                params.gravity = Gravity.TOP or Gravity.START
+                params.x = clampX(margin)
+                params.y = clampY(screen.height() - h - margin)
+            }
+            Prefs.PRESET_BOTTOM_RIGHT -> {
+                params.gravity = Gravity.TOP or Gravity.START
+                params.x = clampX(screen.width() - w - margin)
+                params.y = clampY(screen.height() - h - margin)
+            }
+            else -> {
+                params.gravity = Gravity.TOP or Gravity.START
+                params.x = clampX(prefs.posX)
+                params.y = clampY(prefs.posY)
+            }
+        }
+        try { wm.updateViewLayout(root, params) } catch (_: Exception) {}
+    }
+
+    fun update(info: MemInfo) {
+        if (!added) return
+        lastInfo = info
+        val pct = info.usedPercent
+        val color = if (pct >= prefs.warnThreshold) COLOR_HIGH else COLOR_OK
+
+        if (pct != lastPercent) {
+            tvPercent?.apply {
+                text = "$pct%"
+                setTextColor(color)
+            }
+            bar?.progress = pct
+            tintBar(color)
+            lastPercent = pct
+        }
+
+        val summary = "已用 ${MemoryReader.formatKb(info.usedKb)} / ${MemoryReader.formatKb(info.totalKb)}"
+        if (summary != lastSummary) {
+            tvSummary?.text = summary
+            lastSummary = summary
+        }
+
+        val sb = StringBuilder()
+        sb.append("可用  ").append(MemoryReader.formatKb(info.availableKb)).append('\n')
+        sb.append("缓存  ").append(MemoryReader.formatKb(info.cachedKb)).append('\n')
+        sb.append("空闲  ").append(MemoryReader.formatKb(info.freeKb))
+        if (prefs.showSwap && info.swapTotalKb > 0) {
+            sb.append('\n').append("Swap  ")
+                .append(MemoryReader.formatKb(info.swapUsedKb))
+                .append(" / ")
+                .append(MemoryReader.formatKb(info.swapTotalKb))
+        }
+        val detail = sb.toString()
+        if (detail != lastDetail) {
+            tvDetail?.text = detail
+            lastDetail = detail
+        }
+        // 跟随采样节奏（默认 2s）刷新倒计时；文本未变时不做任何 View 操作。
+        refreshProtect()
+    }
+
+    /** 保活按钮文案与配色：未开启是灰色引导，生效中是绿色倒计时。 */
+    private fun refreshProtect() {
+        val btn = btnProtect ?: return
+        val st = ForegroundKeepAlive.active(context)
+        val text = if (st == null) {
+            "🛡 保护当前应用 ${ForegroundKeepAlive.DEFAULT_MINUTES} 分钟（长按=不定时）"
+        } else {
+            "🛡 保护中：${st.label} · 剩 ${ForegroundKeepAlive.remainingText(st)}（点此取消）"
+        }
+        if (text == lastProtectText) return
+        lastProtectText = text
+        btn.text = text
+        btn.background = GradientDrawable().apply {
+            setColor(Color.parseColor(if (st == null) "#455A64" else "#2E7D32"))
+            cornerRadius = dp(4).toFloat()
+        }
+    }
+
+    /**
+     * 开启 / 取消临时保活。
+     * @param indefinite true 表示直到手动取消（长按触发）。
+     */
+    private fun onProtectClick(indefinite: Boolean = false) {
+        if (!added) return
+        if (!ShellExec.isAuthorized()) {
+            Toast.makeText(context, "保活需要 Shizuku 授权", Toast.LENGTH_LONG).show()
+            return
+        }
+        // 已生效：再点一次即取消
+        if (ForegroundKeepAlive.active(context) != null) {
+            btnProtect?.text = "取消中…"
+            lastProtectText = "取消中…"
+            Thread {
+                val r = ForegroundKeepAlive.cancel(context)
+                handler.post {
+                    if (!added) return@post
+                    lastProtectText = ""
+                    refreshProtect()
+                    Toast.makeText(context, r.message, Toast.LENGTH_SHORT).show()
+                }
+            }.start()
+            return
+        }
+
+        // ignoreCache=true：绕开 3 秒前台包缓存，确保锁定的是"现在"的前台，
+        // 而不是上一次扫描时（比如清理面板刷新时）留下的旧值。
+        // dumpsys 较慢，必须放在后台线程，否则会卡住悬浮窗的主线程。
+        btnProtect?.text = "设置中…"
+        lastProtectText = "设置中…"
+        Thread {
+            val fg = ProcScanner.foregroundPackage(ignoreCache = true)
+            if (fg.isNullOrBlank() || fg == context.packageName) {
+                handler.post {
+                    if (!added) return@post
+                    lastProtectText = ""
+                    refreshProtect()
+                    Toast.makeText(context, "请先切换到要保护的应用，再点这里", Toast.LENGTH_LONG).show()
+                }
+                return@Thread
+            }
+            val minutes = if (indefinite) 0 else ForegroundKeepAlive.DEFAULT_MINUTES
+            val r = ForegroundKeepAlive.protect(context, fg, appLabel(fg), minutes)
+            handler.post {
+                if (!added) return@post
+                lastProtectText = ""
+                refreshProtect()
+                Toast.makeText(context, r.message, Toast.LENGTH_LONG).show()
+                root?.post { applyPosition() }
+            }
+        }.start()
+    }
+
+    private fun appLabel(pkg: String): String = try {
+        val pm = context.packageManager
+        pm.getApplicationInfo(pkg, 0).loadLabel(pm).toString()
+    } catch (_: Throwable) {
+        pkg
+    }
+
+    private fun tintBar(color: Int) {
+        bar?.let { pb ->
+            val bg = GradientDrawable().apply {
+                setColor(Color.parseColor("#33FFFFFF"))
+                cornerRadius = dp(3).toFloat()
+            }
+            val progress = GradientDrawable().apply {
+                setColor(color)
+                cornerRadius = dp(3).toFloat()
+            }
+            val clip = android.graphics.drawable.ClipDrawable(
+                progress, Gravity.START, android.graphics.drawable.ClipDrawable.HORIZONTAL
+            )
+            val layer = android.graphics.drawable.LayerDrawable(
+                arrayOf(bg, clip)
+            ).apply {
+                setId(0, android.R.id.background)
+                setId(1, android.R.id.progress)
+            }
+            pb.progressDrawable = layer
+        }
+    }
+
+    private fun buildView(): LinearLayout {
+        val root = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#D9202020"))
+        }
+
+        val header = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        tvPercent = TextView(context).apply {
+            text = "--%"
+            setTextColor(COLOR_OK)
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        tvSummary = TextView(context).apply {
+            text = "读取中..."
+            setTextColor(Color.parseColor("#D9FFFFFF"))
+        }
+        header.addView(tvPercent)
+        header.addView(tvSummary)
+        root.addView(header)
+
+        bar = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progress = 0
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(6)
+            ).apply { topMargin = dp(6) }
+        }
+        tintBar(COLOR_OK)
+        root.addView(bar)
+
+        detailBox = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
+        tvDetail = TextView(context).apply {
+            setTextColor(Color.parseColor("#B3FFFFFF"))
+        }
+        detailBox?.addView(tvDetail)
+
+        // 清理入口按钮：就地展开/收起清理面板，不再跳转独立页面。
+        btnClean = TextView(context).apply {
+            text = "⚡ 内存清理（点此勾选）"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
+            gravity = Gravity.CENTER
+            // Taller padding: a larger hit area means a tap near the edge lands
+            // on the button instead of the panel background (which would toggle
+            // collapse and look like an unexpected "jump").
+            setPadding(dp(8), dp(9), dp(8), dp(9))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#6A1B9A"))
+                cornerRadius = dp(4).toFloat()
+            }
+            setOnClickListener { toggleCleanPanel() }
+        }
+        detailBox?.addView(btnClean, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(6) })
+
+        // 临时保活：对"此刻正在前台的应用"生效。悬浮窗不抢焦点，所以这里取到的
+        // 前台包就是用户真正在用的应用——比在主界面里猜要可靠得多。
+        btnProtect = TextView(context).apply {
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
+            gravity = Gravity.CENTER
+            setPadding(dp(8), dp(9), dp(8), dp(9))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#455A64"))
+                cornerRadius = dp(4).toFloat()
+            }
+            setOnClickListener { onProtectClick() }
+            // 长按 = 保活到手动取消，适合长时间下载/挂机，不需要反复续时。
+            setOnLongClickListener {
+                onProtectClick(indefinite = true)
+                true
+            }
+        }
+        detailBox?.addView(btnProtect, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(6) })
+        lastProtectText = ""
+        refreshProtect()
+
+        buildCleanPanel()?.let { detailBox?.addView(it) }
+
+        root.addView(detailBox)
+
+        attachTouch(root)
+        return root
+    }
+
+    /** 就地清理面板：状态 / 勾选列表 / 统计 / 全选刷新 / 记住勾选 / 清理所选。 */
+    private fun buildCleanPanel(): LinearLayout? {
+        val panel = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            // 固定宽度撑开悬浮窗以容纳列表；收起(GONE)时不参与测量，悬浮窗自动缩回。
+            setBackgroundColor(Color.parseColor("#2B2B2B"))
+        }
+        cleanPanel = panel
+        // 面板区域消费触摸，避免勾选/滚动时误触到 root 的拖动/收起逻辑。
+        panel.setOnTouchListener { _, _ -> true }
+
+        tvCleanStatus = TextView(context).apply {
+            setTextColor(Color.parseColor("#B0BEC5"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10f)
+            setPadding(dp(8), dp(6), dp(8), dp(2))
+        }
+        panel.addView(tvCleanStatus)
+
+        val scroll = ScrollView(context).apply {
+            setBackgroundColor(Color.TRANSPARENT)
+        }
+        listBox = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        scroll.addView(listBox, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ))
+        panel.addView(scroll, LinearLayout.LayoutParams(
+            dp(244), dp(190)
+        ).apply { topMargin = dp(4) })
+
+        tvCleanStats = TextView(context).apply {
+            setTextColor(Color.parseColor("#CFD8DC"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10f)
+            setPadding(dp(8), dp(4), dp(8), dp(2))
+        }
+        panel.addView(tvCleanStats)
+
+        val actions = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(8), dp(2), dp(8), dp(2))
+        }
+        btnSelectAll = miniButton("全选").apply {
+            setOnClickListener {
+                val all = cleanItems.isNotEmpty() && cleanItems.all { selection[key(it)] != false }
+                cleanItems.forEach { selection[key(it)] = !all }
+                renderRowStates()
+                updateCleanStats()
+            }
+        }
+        btnRefreshClean = miniButton("刷新").apply {
+            setOnClickListener { scanClean(forceRefresh = true) }
+        }
+        actions.addView(btnSelectAll, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(3) })
+        actions.addView(btnRefreshClean, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(3) })
+        panel.addView(actions, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ))
+
+        cbRemember = CheckBox(context).apply {
+            text = "记住本次勾选"
+            setTextColor(Color.parseColor("#ECEFF1"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
+            isChecked = prefs.rememberCleanSelection
+            setOnCheckedChangeListener { _, checked -> prefs.rememberCleanSelection = checked }
+        }
+        panel.addView(cbRemember, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { leftMargin = dp(4) })
+
+        btnDoClean = TextView(context).apply {
+            text = "清理所选 (0)"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
+            gravity = Gravity.CENTER
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#6A1B9A"))
+                cornerRadius = dp(4).toFloat()
+            }
+            setOnClickListener { doClean() }
+        }
+        panel.addView(btnDoClean, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(4) })
+
+        return panel
+    }
+
+    private fun miniButton(text: String): TextView = TextView(context).apply {
+        this.text = text
+        setTextColor(Color.WHITE)
+        setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
+        gravity = Gravity.CENTER
+        setPadding(dp(4), dp(6), dp(4), dp(6))
+        background = GradientDrawable().apply {
+            setColor(Color.parseColor("#455A64"))
+            cornerRadius = dp(4).toFloat()
+        }
+    }
+
+    private fun attachTouch(view: View) {
+        var downX = 0f
+        var downY = 0f
+        var initX = 0
+        var initY = 0
+        var moved = false
+        val touchSlop = dp(6)
+
+        view.setOnTouchListener { v, event ->
+            // Fixed position: ignore drag, but keep tap-to-expand.
+            if (prefs.fixedPosition) {
+                if (event.actionMasked == MotionEvent.ACTION_UP) toggleExpand()
+                return@setOnTouchListener true
+            }
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = event.rawX
+                    downY = event.rawY
+                    initX = params.x
+                    initY = params.y
+                    moved = false
+                    true
+                }
+
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.rawX - downX
+                    val dy = event.rawY - downY
+                    if (!moved && (abs(dx) > touchSlop || abs(dy) > touchSlop)) {
+                        moved = true
+                    }
+                    if (moved) {
+                        params.x = initX + dx.toInt()
+                        params.y = initY + dy.toInt()
+                        try { wm.updateViewLayout(v, params) } catch (_: Exception) {}
+                    }
+                    true
+                }
+
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (!moved && event.actionMasked == MotionEvent.ACTION_UP) {
+                        toggleExpand()
+                    }
+                    // Remember custom position after a drag
+                    if (moved) {
+                        prefs.posX = params.x
+                        prefs.posY = params.y
+                        if (prefs.positionPreset != Prefs.PRESET_CUSTOM) {
+                            prefs.positionPreset = Prefs.PRESET_CUSTOM
+                        }
+                    }
+                    moved = false
+                    true
+                }
+
+                else -> false
+            }
+        }
+    }
+
+    private fun toggleExpand() {
+        expanded = !expanded
+        detailBox?.visibility = if (expanded) View.VISIBLE else View.GONE
+        lastDetail = ""
+        // Height changed after expand/collapse - re-dock to keep the whole window on screen.
+        root?.post { applyPosition() }
+    }
+
+    /** 点「⚡清理」就地展开清理面板并扫描候选，不打开任何页面。 */
+    private fun toggleCleanPanel() {
+        if (!added) return
+        cleanPanelVisible = !cleanPanelVisible
+        cleanPanel?.visibility = if (cleanPanelVisible) View.VISIBLE else View.GONE
+        btnClean?.text = if (cleanPanelVisible) "▾ 收起清理列表" else "⚡ 内存清理（点此勾选）"
+        root?.post { applyPosition() }
+        if (cleanPanelVisible) scanClean()
+    }
+
+    private fun key(p: ProcScanner.Proc): String = p.packageName ?: p.identifier
+
+    /** 读不到细分内存时显示 —，不显示误导性的 0；读到 0 就是 0（用 valid 区分）。 */
+    private fun mem(p: ProcScanner.Proc, kb: Long): String =
+        if (!p.breakdown.valid) "—" else MemoryReader.formatKb(kb)
+
+    /** 短生命周期线程扫描候选 + 补细分，主线程更新列表。 */
+    private fun scanClean(forceRefresh: Boolean = false) {
+        if (scanning || !added) return
+        // 非强制刷新时，若刚才已经扫过且仍在有效期内，直接用现有列表渲染，
+        // 零扫描、不闪"扫描中…"。只有超时或用户点「刷新」才真正重扫。
+        if (!forceRefresh && cleanItems.isNotEmpty() &&
+            System.currentTimeMillis() - cleanScannedAt < ProcScanner.snapshotTtlMs()
+        ) {
+            tvCleanStatus?.text = if (ShellExec.isAuthorized()) {
+                "Shizuku 已授权 · 可清理 ${cleanItems.size} 项"
+            } else {
+                "未授权 Shizuku · 部分进程不可清理"
+            }
+            renderRows()
+            updateCleanStats()
+            root?.post { applyPosition() }
+            return
+        }
+        scanning = true
+        tvCleanStatus?.text = if (cleanItems.isEmpty()) "扫描中…" else "更新中…"
+        btnRefreshClean?.isEnabled = false
+        val gen = ++cleanGeneration
+        Thread {
+            try {
+                // 优先复用共享快照（进程页/清理页刚扫过），零扫描、秒开。
+                val raw = RedundantCleaner.smartCandidatesCached(context, forceRefresh)
+                handler.post {
+                    if (!added || gen != cleanGeneration) return@post
+                    scanning = false
+                    btnRefreshClean?.isEnabled = true
+                    cleanScannedAt = System.currentTimeMillis()
+                    cleanItems = raw
+                    // 保留已勾选项；新项按记忆恢复；已消失的项移除。
+                    val remembered = prefs.redundantSelection
+                    val newSel = mutableMapOf<String, Boolean>()
+                    cleanItems.forEach { p ->
+                        newSel[key(p)] = selection[key(p)] ?: (remembered[key(p)] != false)
+                    }
+                    selection.clear()
+                    selection.putAll(newSel)
+                    tvCleanStatus?.text = if (ShellExec.isAuthorized()) {
+                        "Shizuku 已授权 · 可清理 ${cleanItems.size} 项"
+                    } else {
+                        "未授权 Shizuku · 部分进程不可清理"
+                    }
+                    renderRows()
+                    updateCleanStats()
+                    root?.post { applyPosition() }
+                }
+            } catch (_: Throwable) {
+                handler.post {
+                    if (!added || gen != cleanGeneration) return@post
+                    scanning = false
+                    btnRefreshClean?.isEnabled = true
+                    tvCleanStatus?.text = "扫描失败，点「刷新」重试"
+                }
+            }
+        }.start()
+    }
+
+    /** 行 View 复用，固定上限，避免候选很多时无限 addView 拉高占用。 */
+    private inner class CleanRow(ctx: Context) {
+        val root = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(6), dp(5), dp(6), dp(5))
+            setBackgroundColor(Color.parseColor("#383838"))
+        }
+        val check = CheckBox(ctx).apply {
+            isClickable = false
+            isFocusable = false
+        }
+        val name = TextView(ctx).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
+            setTextColor(Color.WHITE)
+            typeface = Typeface.DEFAULT_BOLD
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        val sub = TextView(ctx).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 9f)
+            setTextColor(Color.parseColor("#90A4AE"))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        val memLine = TextView(ctx).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 9f)
+            setTextColor(Color.parseColor("#81C784"))
+            gravity = Gravity.END
+        }
+
+        init {
+            root.addView(check, LinearLayout.LayoutParams(dp(30), LinearLayout.LayoutParams.WRAP_CONTENT))
+            val mid = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(name)
+                addView(sub)
+            }
+            root.addView(mid, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            root.addView(memLine, LinearLayout.LayoutParams(dp(96), LinearLayout.LayoutParams.WRAP_CONTENT))
+        }
+    }
+
+    private fun renderRows() {
+        val box = listBox ?: return
+        box.removeAllViews()
+        val shown = cleanItems.take(MAX_CLEAN_ROWS)
+        shown.forEachIndexed { idx, p ->
+            val h = if (idx < cleanRows.size) cleanRows[idx] else CleanRow(context).also { cleanRows.add(it) }
+            val k = key(p)
+            h.check.isChecked = selection[k] != false
+            h.name.text = p.label
+            h.sub.text = p.identifier
+            h.memLine.text = "总 ${MemoryReader.formatKb(p.rssKb)}\n独 ${mem(p, p.breakdown.privateKb)} · 享 ${mem(p, p.breakdown.sharedKb)}"
+            h.root.setOnClickListener {
+                val checked = !(selection[k] != false)
+                selection[k] = checked
+                h.check.isChecked = checked
+                updateCleanStats()
+            }
+            box.addView(h.root, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(2) })
+        }
+        if (cleanItems.size > MAX_CLEAN_ROWS) {
+            val tip = TextView(context).apply {
+                text = "仅显示占用最高 $MAX_CLEAN_ROWS 项（共 ${cleanItems.size} 项）"
+                setTextColor(Color.parseColor("#90A4AE"))
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 9f)
+                setPadding(dp(6), dp(4), dp(6), dp(4))
+            }
+            box.addView(tip)
+        }
+    }
+
+    /** 只更新勾选框状态，不重建列表（全选/刷新统计时用）。 */
+    private fun renderRowStates() {
+        cleanItems.take(MAX_CLEAN_ROWS).forEachIndexed { idx, p ->
+            if (idx < cleanRows.size) cleanRows[idx].check.isChecked = selection[key(p)] != false
+        }
+    }
+
+    private fun selectedItems(): List<ProcScanner.Proc> =
+        cleanItems.filter { selection[key(it)] != false }
+
+    private fun updateCleanStats() {
+        val sel = selectedItems()
+        val rss = sel.sumOf { it.rssKb }
+        val anyValid = sel.any { it.breakdown.valid }
+        val priv = sel.sumOf { it.breakdown.privateKb }
+        val shared = sel.sumOf { it.breakdown.sharedKb }
+        tvCleanStats?.text = "已选 ${sel.size}/${cleanItems.size} · 总 ${MemoryReader.formatKb(rss)} · " +
+                "独 ${if (anyValid) MemoryReader.formatKb(priv) else "—"} · " +
+                "享 ${if (anyValid) MemoryReader.formatKb(shared) else "—"}"
+        btnDoClean?.text = "清理所选 (${sel.size})"
+        btnDoClean?.isEnabled = sel.isNotEmpty() && !cleaning
+        btnSelectAll?.text = if (cleanItems.isNotEmpty() && sel.size == cleanItems.size) "全不选" else "全选"
+    }
+
+    private fun doClean() {
+        if (cleaning || !added) return
+        if (!ShellExec.isAuthorized()) {
+            Toast.makeText(context, "清理需要 Shizuku 授权", Toast.LENGTH_LONG).show()
+            return
+        }
+        val sel = selectedItems()
+        if (sel.isEmpty()) {
+            Toast.makeText(context, "未勾选任何应用", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        // 是否记住本次勾选：开启才写记忆，关闭则保持已有记忆不变
+        if (prefs.rememberCleanSelection) {
+            val merged = prefs.redundantSelection.toMutableMap()
+            cleanItems.forEach { merged[key(it)] = selection[key(it)] != false }
+            prefs.redundantSelection = merged
+        }
+
+        val snap = RedundantCleaner.Preview(
+            count = sel.size,
+            kb = sel.sumOf { it.rssKb },
+            packages = sel.map { key(it) },
+            pkgRss = sel.associate { key(it) to it.rssKb },
+            pkgLabel = sel.associate { key(it) to it.label }
+        )
+        cleaning = true
+        btnDoClean?.text = "清理中…"
+        btnDoClean?.isEnabled = false
+        Thread {
+            val result = RedundantCleaner.cleanSnapshot(snap)
+            handler.post {
+                if (!added) return@post
+                cleaning = false
+                Toast.makeText(context, result.summary, Toast.LENGTH_LONG).show()
+                // 关键：清理完不再重扫整机进程。按确实成功的包名在本地精确移除，
+                // 失败项留在列表里；面板原地刷新，用户看不到第二次"加载"。
+                val okSet = result.okNames.toSet()
+                if (okSet.isNotEmpty()) {
+                    // 作废在途扫描结果，并把仍在"扫描中"的状态复位
+                    cleanGeneration++
+                    scanning = false
+                    btnRefreshClean?.isEnabled = true
+                    cleanItems = cleanItems.filter { key(it) !in okSet }
+                    okSet.forEach { selection.remove(it) }
+                    cleanScannedAt = System.currentTimeMillis()
+                    // 20 秒内再次展开面板 / 进入清理页可零扫描复用
+                    if (cleanItems.isNotEmpty()) ProcScanner.publishSnapshot(cleanItems)
+                    renderRows()
+                }
+                updateCleanStats()
+                root?.post { applyPosition() }
+            }
+        }.start()
+    }
+
+    private fun dp(value: Int): Int =
+        (value * context.resources.displayMetrics.density).toInt()
+
+    companion object {
+        private val COLOR_OK = Color.parseColor("#66BB6A")
+        private val COLOR_HIGH = Color.parseColor("#EF5350")
+        private const val MAX_CLEAN_ROWS = 30
+    }
+}

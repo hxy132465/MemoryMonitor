@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">内存检测器</string>
+    <string name="channel_name">内存监测</string>
+    <string name="channel_desc">悬浮窗内存监测服务</string>
+    <string name="notif_title">内存监测运行中</string>
+</resources>
