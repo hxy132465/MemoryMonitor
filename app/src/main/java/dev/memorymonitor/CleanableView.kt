@@ -42,39 +42,72 @@ class CleanableView(private val host: ProcessListActivity) : LinearLayout(host) 
     private var loadedOnce = false
     // 列表代际号：清理后在途的旧结果自动作废，不会把已清理项刷回列表。
     private var listGeneration = 0
+    // 展开后的进程/线程数据：仅点开某应用时按需加载，折叠或刷新即丢弃。
+    private val expandedKeys = mutableSetOf<String>()
+    private val treeCache = mutableMapOf<String, List<ProcScanner.ProcInfo>>()
+    private var treeGeneration = 0
+
+    /** 扁平显示行：一个应用 + 可选的展开区。 */
+    private sealed class DisplayRow {
+        data class App(val proc: ProcScanner.Proc) : DisplayRow()
+        data class Tree(val key: String, val proc: ProcScanner.Proc) : DisplayRow()
+    }
+
+    private var displayRows = listOf<DisplayRow>()
+
+    private fun rebuildDisplayRows() {
+        val out = mutableListOf<DisplayRow>()
+        for (p in items) {
+            out.add(DisplayRow.App(p))
+            if (expandedKeys.contains(p.key())) out.add(DisplayRow.Tree(p.key(), p))
+        }
+        displayRows = out
+    }
 
     private val adapter = object : BaseAdapter() {
-        override fun getCount(): Int = items.size
-        override fun getItem(position: Int): Any = items[position]
+        override fun getCount(): Int = displayRows.size
+        override fun getItem(position: Int): Any = displayRows[position]
         override fun getItemId(position: Int): Long = position.toLong()
+        override fun getViewTypeCount(): Int = 2
+        override fun getItemViewType(position: Int): Int =
+            if (displayRows[position] is DisplayRow.Tree) 1 else 0
 
         override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
-            val p = items[position]
-            val row: View
-            val h: Row
-            if (convertView is LinearLayout && convertView.tag is Row) {
-                row = convertView
-                h = row.tag as Row
-            } else {
-                h = Row(host)
-                row = h.root
-                row.tag = h
+            return when (val d = displayRows[position]) {
+                is DisplayRow.App -> appView(d.proc, convertView, parent)
+                is DisplayRow.Tree -> treeView(d.key, d.proc, convertView)
             }
-            val key = p.key()
-            // 先摘掉监听，避免复用时 isChecked 赋值触发误改
-            h.check.setOnCheckedChangeListener(null)
-            h.check.isChecked = selection[key] ?: true
-            h.check.setOnCheckedChangeListener { _, checked ->
-                selection[key] = checked
-                updateStats()
-            }
-            h.name.text = p.label
-            h.sub.text = p.identifier
-            h.rss.text = "总 ${MemoryReader.formatKb(p.rssKb)}"
-            h.privateMem.text = "独立 ${mem(p, p.breakdown.privateKb)}"
-            h.sharedMem.text = "共享 ${mem(p, p.breakdown.sharedKb)}"
-            return row
         }
+    }
+
+    private fun appView(p: ProcScanner.Proc, convertView: View?, parent: ViewGroup?): View {
+        val row: View
+        val h: Row
+        if (convertView is LinearLayout && convertView.tag is Row) {
+            row = convertView
+            h = row.tag as Row
+        } else {
+            h = Row(host)
+            row = h.root
+            row.tag = h
+        }
+        val key = p.key()
+        // 先摘掉监听，避免复用时 isChecked 赋值触发误改
+        h.check.setOnCheckedChangeListener(null)
+        h.check.isChecked = selection[key] ?: true
+        h.check.setOnCheckedChangeListener { _, checked ->
+            selection[key] = checked
+            updateStats()
+        }
+        h.name.text = p.label
+        h.sub.text = p.identifier
+        h.rss.text = "总 ${MemoryReader.formatKb(p.rssKb)}"
+        h.privateMem.text = "独立 ${mem(p, p.breakdown.privateKb)}"
+        h.sharedMem.text = "共享 ${mem(p, p.breakdown.sharedKb)}"
+        val isExpanded = expandedKeys.contains(key)
+        h.expand.text = if (isExpanded) "▾" else "▸"
+        h.expand.setOnClickListener { toggleExpand(key) }
+        return row
     }
 
     init {
@@ -173,6 +206,8 @@ class CleanableView(private val host: ProcessListActivity) : LinearLayout(host) 
         addView(footer, LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
     }
 
+    private fun px(v: Int): Int = (v * host.resources.displayMetrics.density).toInt()
+
     private fun ProcScanner.Proc.key(): String = packageName ?: identifier
 
     /** 读不到细分内存时显示 —，不显示误导性的 0；读到 0 就是 0（用 valid 区分）。 */
@@ -239,8 +274,109 @@ class CleanableView(private val host: ProcessListActivity) : LinearLayout(host) 
         } else {
             items.forEach { if (!selection.containsKey(it.key())) selection[it.key()] = remembered[it.key()] != false }
         }
+        // 丢弃已不在列表里的展开项，避免残留显示。
+        val liveKeys = items.map { it.key() }.toSet()
+        expandedKeys.retainAll(liveKeys)
+        treeCache.keys.retainAll(liveKeys)
+        treeGeneration++
+        rebuildDisplayRows()
         adapter.notifyDataSetChanged()
         updateStats()
+    }
+
+    // ---- 展开：进程 / 线程 ----
+
+    private fun toggleExpand(key: String) {
+        if (expandedKeys.contains(key)) {
+            expandedKeys.remove(key)
+            treeCache.remove(key)
+        } else {
+            expandedKeys.add(key)
+            if (!treeCache.containsKey(key)) loadTree(key)
+        }
+        rebuildDisplayRows()
+        adapter.notifyDataSetChanged()
+    }
+
+    private fun loadTree(key: String) {
+        val gen = treeGeneration
+        Thread {
+            val tree = try { ProcScanner.processTree(key) } catch (_: Throwable) { emptyList() }
+            handler.post {
+                if (host.isFinishing || host.isDestroyed || gen != treeGeneration) return@post
+                treeCache[key] = tree
+                if (expandedKeys.contains(key)) {
+                    rebuildDisplayRows()
+                    adapter.notifyDataSetChanged()
+                }
+            }
+        }.start()
+    }
+
+    private fun treeView(key: String, app: ProcScanner.Proc, convertView: View?): View {
+        val wrap = (convertView as? LinearLayout)?.takeIf { it.tag == "tree" } ?: LinearLayout(host).apply {
+            orientation = VERTICAL
+            tag = "tree"
+            setBackgroundColor(Color.parseColor("#EEEEEE"))
+            setPadding(px(20), px(2), px(8), px(6))
+        }
+        wrap.removeAllViews()
+        val tree = treeCache[key]
+        if (tree == null) {
+            wrap.addView(TextView(host).apply {
+                text = "读取进程 / 线程…"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+                setTextColor(Color.parseColor("#757575"))
+                setPadding(px(4), px(3), 0, px(3))
+            })
+            return wrap
+        }
+        if (tree.isEmpty()) {
+            wrap.addView(TextView(host).apply {
+                text = "未读到进程（可能已退出，或权限不足）"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+                setTextColor(Color.parseColor("#757575"))
+                setPadding(px(4), px(3), 0, px(3))
+            })
+            return wrap
+        }
+        for (proc in tree) {
+            val row = LinearLayout(host).apply {
+                orientation = HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(px(4), px(4), 0, px(1))
+            }
+            val info = TextView(host).apply {
+                val shortName = proc.name.substringAfterLast('/')
+                text = "$shortName  pid=${proc.pid}  ${MemoryReader.formatKb(proc.rssKb)}\n线程 ${proc.threads.size}"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                setTextColor(Color.parseColor("#37474F"))
+            }
+            row.addView(info, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ))
+            wrap.addView(row)
+            val shown = proc.threads.take(8)
+            shown.forEach { t ->
+                wrap.addView(TextView(host).apply {
+                    text = "└ tid=${t.tid} ${t.name}${if (t.state.isNotBlank()) " [${t.state}]" else ""}"
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+                    setTextColor(Color.parseColor("#607D8B"))
+                    setPadding(px(14), 0, 0, 0)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                })
+            }
+            if (proc.threads.size > 8) {
+                wrap.addView(TextView(host).apply {
+                    text = "   …另有 ${proc.threads.size - 8} 个线程"
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+                    setTextColor(Color.parseColor("#90A4AE"))
+                    setPadding(px(14), 0, 0, 0)
+                })
+            }
+        }
+        return wrap
     }
 
     private fun selectedItems(): List<ProcScanner.Proc> = items.filter { selection[it.key()] != false }
@@ -359,6 +495,14 @@ class CleanableView(private val host: ProcessListActivity) : LinearLayout(host) 
             setTextColor(Color.parseColor("#6A1B9A"))
             gravity = Gravity.END
         }
+        val expand = TextView(ctx).apply {
+            text = "▸"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            setTextColor(Color.parseColor("#757575"))
+            gravity = Gravity.CENTER
+            setPadding(px(6), 0, 0, 0)
+            isClickable = true
+        }
 
         init {
             root.addView(check, LinearLayout.LayoutParams(px(34), LinearLayout.LayoutParams.WRAP_CONTENT))
@@ -376,6 +520,7 @@ class CleanableView(private val host: ProcessListActivity) : LinearLayout(host) 
                 addView(sharedMem)
             }
             root.addView(right, LinearLayout.LayoutParams(px(92), LinearLayout.LayoutParams.WRAP_CONTENT))
+            root.addView(expand, LinearLayout.LayoutParams(px(24), LinearLayout.LayoutParams.WRAP_CONTENT))
         }
     }
 }

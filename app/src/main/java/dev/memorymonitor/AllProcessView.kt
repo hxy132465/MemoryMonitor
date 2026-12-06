@@ -56,6 +56,8 @@ class AllProcessView(private val host: ProcessListActivity) : LinearLayout(host)
     private var scanDone = false
     // Foreground package, fetched off the UI thread during refresh().
     private var foregroundPkg: String? = null
+    // 当前保活中的应用包名，用于给列表项染色。仅在刷新/保活变化时读取一次。
+    private var keepAlivePkg: String? = null
     private var loadedOnce = false
 
     private val sortLabels = arrayOf("按内存排序", "按 CPU 排序", "按名称排序")
@@ -91,7 +93,16 @@ class AllProcessView(private val host: ProcessListActivity) : LinearLayout(host)
             h.barFill.layoutParams = LayoutParams(0, h.barHeight, ratio.coerceAtLeast(0.001f))
             h.barRest.layoutParams = LayoutParams(0, h.barHeight, (1f - ratio).coerceAtLeast(0.001f))
             h.barFill.setBackgroundColor(memColor(p))
+            // 保活中的应用：整行染成浅绿色，名称追加盾牌标记，和普通进程一眼区分。
+            val isKept = keepAlivePkg != null && keepAlivePkg == p.packageName
+            h.root.setBackgroundColor(if (isKept) Color.parseColor("#E8F5E9") else Color.WHITE)
+            h.name.text = if (isKept) "🛡 ${p.label}" else p.label
             h.root.setOnClickListener { showDetail(p) }
+            // 长按列表项：直接对该应用临时保活（默认 30 分钟），保活后变色。
+            h.root.setOnLongClickListener {
+                keepAlive(p, fromLongPress = true)
+                true
+            }
             return row
         }
     }
@@ -255,6 +266,8 @@ class AllProcessView(private val host: ProcessListActivity) : LinearLayout(host)
         scanDone = false
         btnRefresh.isEnabled = false
         loadedOnce = true
+        // 保活状态可能从悬浮窗/别处变化，刷新时同步一次，颜色才准确。
+        keepAlivePkg = ForegroundKeepAlive.active(host)?.pkg
         if (forceRefresh) ProcScanner.invalidateSnapshot()
         val authorized = ShellExec.isAuthorized()
         tvMode.text = if (authorized) {
@@ -349,7 +362,7 @@ class AllProcessView(private val host: ProcessListActivity) : LinearLayout(host)
         } else {
             val sysCount = processes.count { it.isSystem }
             val userCount = processes.size - sysCount
-            "显示 ${shown.size} / ${processes.size} 个进程（系统 $sysCount · 用户 $userCount）· 点击查看详情"
+            "显示 ${shown.size} / ${processes.size} 个进程（系统 $sysCount · 用户 $userCount）· 点击看详情 · 长按保活"
         }
         listAdapter.notifyDataSetChanged()
     }
@@ -469,7 +482,7 @@ class AllProcessView(private val host: ProcessListActivity) : LinearLayout(host)
      * 与悬浮窗的「保护当前应用」走同一套 [ForegroundKeepAlive] 逻辑，
      * 差别只是目标来自用户手选的进程而不是前台包。
      */
-    private fun keepAlive(p: ProcScanner.Proc) {
+    private fun keepAlive(p: ProcScanner.Proc, fromLongPress: Boolean = false) {
         val pkg = p.packageName
         if (pkg.isNullOrBlank()) {
             Toast.makeText(host, "无包名的原生进程无法保活", Toast.LENGTH_SHORT).show()
@@ -485,11 +498,24 @@ class AllProcessView(private val host: ProcessListActivity) : LinearLayout(host)
         }
         val cur = ForegroundKeepAlive.active(host)
         if (cur != null && cur.pkg == pkg) {
-            Toast.makeText(
-                host,
-                "已在保活中：剩 ${ForegroundKeepAlive.remainingText(cur)}（在悬浮窗或首页可取消）",
-                Toast.LENGTH_LONG
-            ).show()
+            // 长按同一应用：再按一次取消保活，方便切换。
+            if (fromLongPress) {
+                Thread {
+                    val r = ForegroundKeepAlive.cancel(host)
+                    handler.post {
+                        if (host.isFinishing || host.isDestroyed) return@post
+                        keepAlivePkg = null
+                        listAdapter.notifyDataSetChanged()
+                        Toast.makeText(host, r.message, Toast.LENGTH_LONG).show()
+                    }
+                }.start()
+            } else {
+                Toast.makeText(
+                    host,
+                    "已在保活中：剩 ${ForegroundKeepAlive.remainingText(cur)}（在悬浮窗或首页可取消）",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
             return
         }
         Toast.makeText(host, "正在保活 ${p.label}…", Toast.LENGTH_SHORT).show()
@@ -500,6 +526,10 @@ class AllProcessView(private val host: ProcessListActivity) : LinearLayout(host)
             handler.post {
                 if (host.isFinishing) return@post
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1 && host.isDestroyed) return@post
+                if (r.ok) {
+                    keepAlivePkg = pkg
+                    listAdapter.notifyDataSetChanged()
+                }
                 Toast.makeText(host, r.message, Toast.LENGTH_LONG).show()
             }
         }.start()

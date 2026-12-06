@@ -69,6 +69,12 @@ object ProcScanner {
         val exe: String = ""
     )
 
+    /** 线程条目：tid + 内核 comm 名（/proc/<pid>/task/<tid>/comm）。 */
+    data class ThreadInfo(val tid: Int, val name: String, val state: String = "")
+
+    /** 进程条目：下拉展开时展示，一个 Proc 可能对应多个进程（主进程 + :remote 等）。 */
+    data class ProcInfo(val pid: Int, val name: String, val rssKb: Long, val threads: List<ThreadInfo> = emptyList())
+
     private const val HZ = 100.0 // Android standard USER_HZ
     /** Cap cached icons: only the few rows currently on screen need a Drawable. */
     private const val MAX_ICON_CACHE = 48
@@ -483,6 +489,59 @@ object ProcScanner {
         if (s.isBlank()) return null
         Regex("""\bu\d+\s+([A-Za-z0-9_.]+)/""").find(s)?.let { return it.groupValues[1] }
         return Regex("""\su\d+\s+([A-Za-z0-9_.]+)""").find(s)?.groupValues?.get(1)
+    }
+
+    /**
+     * 按包名读取其所有进程及每个进程的线程，供清理列表展开时按需调用。
+     *
+     * 低占用：一次 shell 调用读 /proc，用 awk 一次性输出，不在 App 内常驻任何数据；
+     * 只有用户点开某个应用时才执行，折叠/刷新后结果由调用方丢弃。
+     * 线程名取内核 comm（/proc/<pid>/task/<tid>/comm），最多 15 字符，符合 Linux 限制。
+     */
+    fun processTree(packageName: String): List<ProcInfo> {
+        if (packageName.isBlank()) return emptyList()
+        // 主进程名即包名，子进程为 包名:后缀；comm 可能被截断，用 cmdline 匹配更稳。
+        // 一次 awk 遍历 /proc/[0-9]*，匹配 cmdline 以 包名 或 包名: 开头的进程，
+        // 再读它 /task 下的线程。输出协议：P<pid>\t<rss>\t<name> / T<pid>\t<tid>\t<name>\t<state>
+        val script = "base='$packageName'; " +
+                "for d in /proc/[0-9]*; do " +
+                "  p=\${d##*/}; " +
+                "  n=\$(tr '\\0' ' ' < \"\$d/cmdline\" 2>/dev/null | cut -d' ' -f1); " +
+                "  case \"\$n\" in \"\$base\"|\"\$base\":*) ;; *) continue;; esac; " +
+                "  rss=\$(awk '/^Rss:/{print \$2;exit}' \"\$d/smaps_rollup\" 2>/dev/null); " +
+                "  [ -z \"\$rss\" ] && rss=\$(awk '/^Rss:/{s+=\$2}END{print s+0}' \"\$d/smaps\" 2>/dev/null); " +
+                "  short=\${n##*/}; echo \"P\t\$p\t\${rss:-0}\t\$n\"; " +
+                "  for t in \"\$d/task/[0-9]*\"; do " +
+                "    [ -d \"\$t\" ] || continue; tid=\${t##*/}; " +
+                "    tn=\$(cat \"\$t/comm\" 2>/dev/null); " +
+                "    ts=\$(awk '{print \$3}' \"\$t/stat\" 2>/dev/null); " +
+                "    echo \"T\t\$p\t\$tid\t\${tn:-?}\t\${ts:-?}\"; " +
+                "  done; " +
+                "done"
+        val r = ShellExec.run(arrayOf("sh", "-c", script))
+        val procs = LinkedHashMap<Int, MutableList<ThreadInfo>>()
+        val names = HashMap<Int, String>()
+        val rss = HashMap<Int, Long>()
+        for (line in r.stdout.lines()) {
+            val x = line.split('\t')
+            if (x.size < 3) continue
+            when (x[0]) {
+                "P" -> if (x.size >= 4) {
+                    val pid = x[1].toIntOrNull() ?: continue
+                    names[pid] = x[3]
+                    rss[pid] = x[2].toLongOrNull() ?: 0L
+                    procs.putIfAbsent(pid, ArrayList())
+                }
+                "T" -> if (x.size >= 4) {
+                    val pid = x[1].toIntOrNull() ?: continue
+                    val tid = x[2].toIntOrNull() ?: continue
+                    procs.getOrPut(pid) { ArrayList() }.add(ThreadInfo(tid, x[3], x.getOrNull(4) ?: ""))
+                }
+            }
+        }
+        return procs.map { (pid, threads) ->
+            ProcInfo(pid, names[pid] ?: pid.toString(), rss[pid] ?: 0L, threads.sortedBy { it.tid })
+        }.sortedByDescending { it.rssKb }
     }
 
     /** Detailed information for one PID, read on demand when the user taps a row. */

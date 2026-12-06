@@ -69,6 +69,10 @@ class FloatingWindow(
     private val cleanRows = mutableListOf<CleanRow>()
     private var cleanItems = listOf<ProcScanner.Proc>()
     private val selection = mutableMapOf<String, Boolean>()
+    // 展开后的进程/线程数据：仅用户点开某应用时按需加载，折叠或刷新即丢弃，不常驻。
+    private val expandedKeys = mutableSetOf<String>()
+    private val treeCache = mutableMapOf<String, List<ProcScanner.ProcInfo>>()
+    private var treeGen = 0
     private var cleanPanelVisible = false
     private var scanning = false
     private var cleaning = false
@@ -141,6 +145,9 @@ class FloatingWindow(
         cleanRows.clear()
         cleanItems = emptyList()
         selection.clear()
+        expandedKeys.clear()
+        treeCache.clear()
+        treeGen++
         cleanPanelVisible = false
         lastInfo = null
         lastPercent = -1
@@ -755,6 +762,15 @@ class FloatingWindow(
             setTextColor(Color.parseColor("#81C784"))
             gravity = Gravity.END
         }
+        /** 下拉展开箭头：▸ 收起 / ▾ 展开，点击显示该应用的进程与线程。 */
+        val expand = TextView(ctx).apply {
+            text = "▸"
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f)
+            setTextColor(Color.parseColor("#B0BEC5"))
+            gravity = Gravity.CENTER
+            setPadding(dp(4), 0, dp(2), 0)
+            isClickable = true
+        }
 
         init {
             root.addView(check, LinearLayout.LayoutParams(dp(30), LinearLayout.LayoutParams.WRAP_CONTENT))
@@ -764,7 +780,8 @@ class FloatingWindow(
                 addView(sub)
             }
             root.addView(mid, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-            root.addView(memLine, LinearLayout.LayoutParams(dp(96), LinearLayout.LayoutParams.WRAP_CONTENT))
+            root.addView(memLine, LinearLayout.LayoutParams(dp(84), LinearLayout.LayoutParams.WRAP_CONTENT))
+            root.addView(expand, LinearLayout.LayoutParams(dp(18), LinearLayout.LayoutParams.WRAP_CONTENT))
         }
     }
 
@@ -779,15 +796,19 @@ class FloatingWindow(
             h.name.text = p.label
             h.sub.text = p.identifier
             h.memLine.text = "总 ${MemoryReader.formatKb(p.rssKb)}\n独 ${mem(p, p.breakdown.privateKb)} · 享 ${mem(p, p.breakdown.sharedKb)}"
+            val isExpanded = expandedKeys.contains(k)
+            h.expand.text = if (isExpanded) "▾" else "▸"
             h.root.setOnClickListener {
                 val checked = !(selection[k] != false)
                 selection[k] = checked
                 h.check.isChecked = checked
                 updateCleanStats()
             }
+            h.expand.setOnClickListener { toggleExpand(k) }
             box.addView(h.root, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(2) })
+            if (isExpanded) box.addView(buildTreeView(k, p))
         }
         if (cleanItems.size > MAX_CLEAN_ROWS) {
             val tip = TextView(context).apply {
@@ -798,6 +819,102 @@ class FloatingWindow(
             }
             box.addView(tip)
         }
+    }
+
+    /** 点箭头切换展开：首次展开后台读进程/线程，结果只缓存在 treeCache，收起即移除。 */
+    private fun toggleExpand(k: String) {
+        if (!added) return
+        if (expandedKeys.contains(k)) {
+            expandedKeys.remove(k)
+            treeCache.remove(k)
+        } else {
+            expandedKeys.add(k)
+            if (!treeCache.containsKey(k)) loadTree(k)
+        }
+        renderRows()
+        root?.post { applyPosition() }
+    }
+
+    private fun loadTree(k: String) {
+        val gen = treeGen
+        Thread {
+            val tree = try { ProcScanner.processTree(k) } catch (_: Throwable) { emptyList() }
+            handler.post {
+                if (!added || gen != treeGen) return@post
+                treeCache[k] = tree
+                if (expandedKeys.contains(k)) {
+                    renderRows()
+                    root?.post { applyPosition() }
+                }
+            }
+        }.start()
+    }
+
+    /** 展开区：每个进程一行（pid/内存 + 结束按钮），其线程缩进显示在下方。 */
+    private fun buildTreeView(k: String, app: ProcScanner.Proc): View {
+        val wrap = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#2F2F2F"))
+            setPadding(dp(8), dp(2), dp(4), dp(4))
+        }
+        val tree = treeCache[k]
+        if (tree == null) {
+            wrap.addView(TextView(context).apply {
+                text = "读取进程 / 线程…"
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 9f)
+                setTextColor(Color.parseColor("#90A4AE"))
+                setPadding(dp(4), dp(3), dp(2), dp(3))
+            })
+            return wrap
+        }
+        if (tree.isEmpty()) {
+            wrap.addView(TextView(context).apply {
+                text = "未读到进程（可能已退出，或权限不足）"
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 9f)
+                setTextColor(Color.parseColor("#90A4AE"))
+                setPadding(dp(4), dp(3), dp(2), dp(3))
+            })
+            return wrap
+        }
+        for (proc in tree) {
+            val row = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(4), dp(3), dp(2), dp(1))
+            }
+            val info = TextView(context).apply {
+                val shortName = proc.name.substringAfterLast('/')
+                text = "$shortName  pid=${proc.pid}  ${MemoryReader.formatKb(proc.rssKb)}\n" +
+                        "线程 ${proc.threads.size}"
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 9f)
+                setTextColor(Color.parseColor("#CFD8DC"))
+            }
+            row.addView(info, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ))
+            wrap.addView(row)
+            // 线程：单独一行缩进展示，最多 6 条，避免拉高面板。
+            val shownThreads = proc.threads.take(6)
+            shownThreads.forEach { t ->
+                wrap.addView(TextView(context).apply {
+                    text = "└ tid=${t.tid} ${t.name}${if (t.state.isNotBlank()) " [${t.state}]" else ""}"
+                    setTextSize(TypedValue.COMPLEX_UNIT_DIP, 8f)
+                    setTextColor(Color.parseColor("#78909C"))
+                    setPadding(dp(16), 0, dp(2), 0)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                })
+            }
+            if (proc.threads.size > 6) {
+                wrap.addView(TextView(context).apply {
+                    text = "   …另有 ${proc.threads.size - 6} 个线程"
+                    setTextSize(TypedValue.COMPLEX_UNIT_DIP, 8f)
+                    setTextColor(Color.parseColor("#607D8B"))
+                    setPadding(dp(16), 0, dp(2), 0)
+                })
+            }
+        }
+        return wrap
     }
 
     /** 只更新勾选框状态，不重建列表（全选/刷新统计时用）。 */
