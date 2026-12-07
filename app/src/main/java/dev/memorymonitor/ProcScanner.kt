@@ -142,6 +142,19 @@ object ProcScanner {
     // smaps 读取结果缓存：同一批 pid 在 TTL 内不再重复读（清理页刷新/来回切页时命中）。
     private var breakdownCache: Map<Int, MemBreakdown> = emptyMap()
     private var breakdownCacheAt = 0L
+
+    /** scan() 传入的 ActivityManager，供 readViaActivityManager 直接复用，避免反射失败。 */
+    @Volatile private var lastAm: ActivityManager? = null
+
+    /**
+     * 最近一次细分读取的诊断信息（模式 · smaps 命中数 · 官方 API 命中数 · 首条错误）。
+     * 直接显示在进程页底部：用户截一张图即可定位卡在哪一层。
+     */
+    @Volatile var lastDiag: String = ""
+        private set
+
+    /** 最近一次 smaps 批读的 stderr 首行（用来诊断 awk/cat 不可用、权限拒绝等）。 */
+    @Volatile private var lastSmapsErr: String = ""
     // 与快照同一时间窗：同一批 pid 反复读 smaps 直接命中，来回切页不再重复读。
     private const val BREAKDOWN_TTL_MS = 20_000L
 
@@ -193,6 +206,7 @@ object ProcScanner {
     }
 
     fun scan(pm: PackageManager, am: ActivityManager): List<Proc> {
+        lastAm = am
         val now = System.currentTimeMillis()
         val jiffies = readJiffies()
         val elapsedSec = if (prevTimeMs > 0) (now - prevTimeMs) / 1000.0 else 0.0
@@ -399,15 +413,38 @@ object ProcScanner {
         }
         if (missing.isEmpty()) return result
 
-        // ① 首选 smaps（PSS 口径，需要 Shizuku / root）。
+        // ① 首选 smaps（PSS 口径，需要 Shizuku Root）。
+        var smapsHit = 0
+        var lastErr = ""
         for (batch in missing.chunked(48)) {
-            result.putAll(readSmapsBatch(batch))
+            val m = readSmapsBatch(batch)
+            smapsHit += m.size
+            if (lastSmapsErr.isNotBlank()) lastErr = lastSmapsErr
+            result.putAll(m)
         }
 
         // ② 次选 ActivityManager.getProcessMemoryInfo：由 system_server 读取再回传，
         //    普通模式（无 Shizuku）往往也能拿到本应用可见进程的 PSS/Private。
         val rest = missing.filter { result[it]?.usable != true }
-        if (rest.isNotEmpty()) result.putAll(readViaActivityManager(rest))
+        var amHit = 0
+        if (rest.isNotEmpty()) {
+            val m = readViaActivityManager(rest)
+            amHit = m.size
+            result.putAll(m)
+        }
+
+        lastDiag = buildString {
+            append("诊断：")
+            append(when {
+                !ShellExec.isShizukuAvailable() -> "普通模式"
+                !ShellExec.isAuthorized() -> "Shizuku 未授权"
+                ProcessKiller.shizukuIsRoot() -> "Shizuku Root"
+                else -> "Shizuku ADB"
+            })
+            append(" · smaps ").append(smapsHit).append('/').append(missing.size)
+            if (rest.isNotEmpty()) append(" · 官方 ").append(amHit).append('/').append(rest.size)
+            if (lastErr.isNotBlank()) append(" · ").append(lastErr)
+        }
 
         // 合并进缓存：上次缓存的项 + 本次新读到的项，整体刷新时间戳。
         val merged = HashMap(breakdownCache)
@@ -427,10 +464,13 @@ object ProcScanner {
      * 改成 cat 后，单个进程失败只丢它自己，其余照常输出。
      */
     private fun readSmapsBatch(batch: List<Int>): Map<Int, MemBreakdown> {
+        lastSmapsErr = ""
         val out = HashMap<Int, MemBreakdown>()
         val cmd = StringBuilder()
         cmd.append("(for p in ${batch.joinToString(" ")}; do echo \"@@\$p\"; ")
-        cmd.append("cat /proc/\$p/smaps_rollup 2>/dev/null || cat /proc/\$p/smaps 2>/dev/null; done) | awk '")
+        // 用绝对路径：Shizuku 的远程进程环境未必带完整 PATH，靠 PATH 找 cat/awk 会全空。
+        cmd.append("/system/bin/cat /proc/\$p/smaps_rollup 2>/dev/null || ")
+        cmd.append("/system/bin/cat /proc/\$p/smaps 2>/dev/null; done) | /system/bin/awk '")
         cmd.append("/^@@/{if(p!=\"\")printf \"%s %d %d %d %d\\n\",p,rss,pss,pc+pd,sc+sd;")
         cmd.append("p=substr(\$0,3);rss=pss=pc=pd=sc=sd=0;next} ")
         cmd.append("/^Rss:/{rss+=\$2} /^Pss:/{pss+=\$2} ")
@@ -438,6 +478,12 @@ object ProcScanner {
         cmd.append("/^Shared_Clean:/{sc+=\$2} /^Shared_Dirty:/{sd+=\$2} ")
         cmd.append("END{if(p!=\"\")printf \"%s %d %d %d %d\\n\",p,rss,pss,pc+pd,sc+sd}'")
         val r = ShellExec.run(arrayOf("sh", "-c", cmd.toString()))
+        if (r.exitCode != 0) {
+            lastSmapsErr = r.stderr.lineSequence()
+                .firstOrNull { it.isNotBlank() }
+                ?.trim()?.take(60)
+                ?: "exit ${r.exitCode}"
+        }
         for (line in r.stdout.lines()) {
             val parts = line.trim().split(Regex("\\s+"))
             if (parts.size < 5) continue
@@ -497,8 +543,8 @@ object ProcScanner {
         return out
     }
 
-    /** 通过反射拿全局 Application（ProcScanner 是 object，没有 Context 字段）。 */
-    private fun appActivityManager(): ActivityManager? = try {
+    /** 优先用 scan() 传进来的 ActivityManager；拿不到再反射全局 Application。 */
+    private fun appActivityManager(): ActivityManager? = lastAm ?: try {
         val app = Class.forName("android.app.ActivityThread")
             .getMethod("currentApplication")
             .invoke(null) as? android.content.Context

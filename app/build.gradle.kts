@@ -10,8 +10,8 @@ android {
         applicationId = "dev.memorymonitor"
         minSdk = 26
         targetSdk = 36
-        versionCode = 30
-        versionName = "4.7"
+        versionCode = 31
+        versionName = "4.8"
     }
 
     compileOptions {

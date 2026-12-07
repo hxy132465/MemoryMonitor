@@ -396,7 +396,9 @@ class AllProcessView(private val host: ProcessListActivity) : LinearLayout(host)
                 pssCount == 0 -> "　[映射 $mapCount 项]"
                 else -> "　[PSS $pssCount 项 · 映射 $mapCount 项]"
             }
-            "显示 ${shown.size} / ${processes.size} 个进程（系统 $sysCount · 用户 $userCount）· 点击详情 · 长按保活\n$basis"
+            val diag = ProcScanner.lastDiag
+            "显示 ${shown.size} / ${processes.size} 个进程（系统 $sysCount · 用户 $userCount）· 点击详情 · 长按保活\n$basis" +
+                    (if (diag.isNotBlank()) "\n$diag" else "")
         }
         listAdapter.notifyDataSetChanged()
     }
