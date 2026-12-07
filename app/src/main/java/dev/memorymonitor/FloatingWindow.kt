@@ -72,6 +72,8 @@ class FloatingWindow(
     // 展开后的进程/线程数据：仅用户点开某应用时按需加载，折叠或刷新即丢弃，不常驻。
     private val expandedKeys = mutableSetOf<String>()
     private val treeCache = mutableMapOf<String, List<ProcScanner.ProcInfo>>()
+    // 每个 key 的树视图只淡入一次（数据到达那次），后续勾选/刷新重建不再动画，避免闪烁。
+    private val treeAnimated = mutableSetOf<String>()
     private var treeGen = 0
     private var cleanPanelVisible = false
     private var scanning = false
@@ -147,6 +149,7 @@ class FloatingWindow(
         selection.clear()
         expandedKeys.clear()
         treeCache.clear()
+        treeAnimated.clear()
         treeGen++
         cleanPanelVisible = false
         lastInfo = null
@@ -449,7 +452,10 @@ class FloatingWindow(
                 setColor(Color.parseColor("#6A1B9A"))
                 cornerRadius = dp(4).toFloat()
             }
-            setOnClickListener { toggleCleanPanel() }
+            setOnClickListener {
+                Anim.press(this)
+                toggleCleanPanel()
+            }
         }
         detailBox?.addView(btnClean, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
@@ -466,9 +472,13 @@ class FloatingWindow(
                 setColor(Color.parseColor("#455A64"))
                 cornerRadius = dp(4).toFloat()
             }
-            setOnClickListener { onProtectClick() }
+            setOnClickListener {
+                Anim.press(this)
+                onProtectClick()
+            }
             // 长按 = 保活到手动取消，适合长时间下载/挂机，不需要反复续时。
             setOnLongClickListener {
+                Anim.press(this)
                 onProtectClick(indefinite = true)
                 true
             }
@@ -532,6 +542,7 @@ class FloatingWindow(
         }
         btnSelectAll = miniButton("全选").apply {
             setOnClickListener {
+                Anim.press(this)
                 val all = cleanItems.isNotEmpty() && cleanItems.all { selection[key(it)] != false }
                 cleanItems.forEach { selection[key(it)] = !all }
                 renderRowStates()
@@ -539,7 +550,10 @@ class FloatingWindow(
             }
         }
         btnRefreshClean = miniButton("刷新").apply {
-            setOnClickListener { scanClean(forceRefresh = true) }
+            setOnClickListener {
+                Anim.press(this)
+                scanClean(forceRefresh = true)
+            }
         }
         actions.addView(btnSelectAll, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(3) })
         actions.addView(btnRefreshClean, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(3) })
@@ -568,7 +582,10 @@ class FloatingWindow(
                 setColor(Color.parseColor("#6A1B9A"))
                 cornerRadius = dp(4).toFloat()
             }
-            setOnClickListener { doClean() }
+            setOnClickListener {
+                Anim.press(this)
+                doClean()
+            }
         }
         panel.addView(btnDoClean, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
@@ -651,6 +668,8 @@ class FloatingWindow(
     private fun toggleExpand() {
         expanded = !expanded
         detailBox?.visibility = if (expanded) View.VISIBLE else View.GONE
+        // 展开时淡入一次；收起直接隐藏（要立刻缩回尺寸并重排位置）。
+        if (expanded) Anim.fadeIn(detailBox)
         lastDetail = ""
         // Height changed after expand/collapse - re-dock to keep the whole window on screen.
         root?.post { applyPosition() }
@@ -662,6 +681,7 @@ class FloatingWindow(
         cleanPanelVisible = !cleanPanelVisible
         cleanPanel?.visibility = if (cleanPanelVisible) View.VISIBLE else View.GONE
         btnClean?.text = if (cleanPanelVisible) "▾ 收起清理列表" else "⚡ 内存清理（点此勾选）"
+        if (cleanPanelVisible) Anim.fadeIn(cleanPanel)
         root?.post { applyPosition() }
         if (cleanPanelVisible) scanClean()
     }
@@ -827,6 +847,7 @@ class FloatingWindow(
         if (expandedKeys.contains(k)) {
             expandedKeys.remove(k)
             treeCache.remove(k)
+            treeAnimated.remove(k)
         } else {
             expandedKeys.add(k)
             if (!treeCache.containsKey(k)) loadTree(k)
@@ -914,6 +935,8 @@ class FloatingWindow(
                 })
             }
         }
+        // 数据首次到达时淡入一次；后续勾选/刷新重建不重复动画。
+        if (treeAnimated.add(k)) Anim.fadeIn(wrap)
         return wrap
     }
 

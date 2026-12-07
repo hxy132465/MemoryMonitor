@@ -54,6 +54,8 @@ class MainActivity : Activity() {
     private var lastKeepAliveText = ""
 
     private var cleaning = false
+    // 百分比数字只在首屏滚动一次，后续每秒刷新直接 setText，不重复动画。
+    private var firstDashboardRender = true
 
     // 授权结果回来后立即刷新状态行，不必等下一次 onResume。
     private val permissionListener = rikka.shizuku.Shizuku.OnRequestPermissionResultListener { _, _ ->
@@ -266,6 +268,19 @@ class MainActivity : Activity() {
         settingsPanel = SettingsPanel(this, prefs) { notifySettings() }
         content.addView(settingsPanel, LP())
 
+        // 首屏一次性入场：可见卡片/按钮依次淡入上移，间隔 45ms。
+        // 只在 onCreate 构建时播放一次；GONE 的项（权限按钮、结果、设置面板）不参与，
+        // 避免稍后变可见时残留 alpha。系统关动画时 Anim 内部直接跳过。
+        content.post {
+            var order = 0
+            for (i in 0 until content.childCount) {
+                val child = content.getChildAt(i)
+                if (child.visibility != View.VISIBLE) continue
+                Anim.fadeInUp(child, order * 45L)
+                order++
+            }
+        }
+
         return root
     }
 
@@ -331,6 +346,7 @@ class MainActivity : Activity() {
                     btnOneTap.text = "一键清理"
                     tvCleanResult.text = result.summary
                     tvCleanResult.visibility = View.VISIBLE
+                    Anim.fadeInUp(tvCleanResult)
                 }
             } catch (_: Throwable) {
                 handler.post {
@@ -340,6 +356,7 @@ class MainActivity : Activity() {
                     btnOneTap.text = "一键清理"
                     tvCleanResult.text = "清理失败，请重试"
                     tvCleanResult.visibility = View.VISIBLE
+                    Anim.fadeInUp(tvCleanResult)
                 }
             }
         }.start()
@@ -458,7 +475,12 @@ class MainActivity : Activity() {
     }
 
     private fun renderDashboard(info: MemInfo) {
-        tvPercent.text = "${info.usedPercent}%"
+        if (firstDashboardRender) {
+            firstDashboardRender = false
+            Anim.countUpPercent(tvPercent, info.usedPercent)
+        } else {
+            tvPercent.text = "${info.usedPercent}%"
+        }
         val color = when {
             info.usedPercent >= prefs.warnThreshold -> Color.parseColor("#E53935")
             info.usedPercent >= 70 -> Color.parseColor("#FB8C00")

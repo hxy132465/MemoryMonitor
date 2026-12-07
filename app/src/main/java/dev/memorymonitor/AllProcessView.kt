@@ -94,8 +94,20 @@ class AllProcessView(private val host: ProcessListActivity) : LinearLayout(host)
             h.barRest.layoutParams = LayoutParams(0, h.barHeight, (1f - ratio).coerceAtLeast(0.001f))
             h.barFill.setBackgroundColor(memColor(p))
             // 保活中的应用：整行染成浅绿色，名称追加盾牌标记，和普通进程一眼区分。
+            // 仅当保活状态翻转时播放一次颜色过渡；滚动复用时直接设色，避免动画残留。
             val isKept = keepAlivePkg != null && keepAlivePkg == p.packageName
-            h.root.setBackgroundColor(if (isKept) Color.parseColor("#E8F5E9") else Color.WHITE)
+            val keptColor = Color.parseColor("#E8F5E9")
+            val normalColor = Color.WHITE
+            if (h.lastKept == null || h.lastKept == isKept) {
+                h.root.setBackgroundColor(if (isKept) keptColor else normalColor)
+            } else {
+                Anim.colorTransition(
+                    h.root,
+                    if (h.lastKept == true) keptColor else normalColor,
+                    if (isKept) keptColor else normalColor
+                )
+            }
+            h.lastKept = isKept
             h.name.text = if (isKept) "🛡 ${p.label}" else p.label
             h.root.setOnClickListener { showDetail(p) }
             // 长按列表项：直接对该应用临时保活（默认 30 分钟），保活后变色。
@@ -611,6 +623,8 @@ class AllProcessView(private val host: ProcessListActivity) : LinearLayout(host)
         val barFill = View(ctx)
         val barRest = View(ctx).apply { setBackgroundColor(Color.parseColor("#E8E8E8")) }
         val barHeight = px(3)
+        // 记录上次绑定的保活状态，仅在翻转时播放一次颜色过渡（滚动复用不重复动画）。
+        var lastKept: Boolean? = null
 
         init {
             root.addView(icon, LinearLayout.LayoutParams(px(30), px(30)))

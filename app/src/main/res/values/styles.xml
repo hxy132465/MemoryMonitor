@@ -5,5 +5,14 @@
         <item name="android:colorAccent">#2E7D32</item>
         <item name="android:statusBarColor">#F5F5F5</item>
         <item name="android:navigationBarColor">#F5F5F5</item>
+        <!-- 页面切换：轻微滑动 + 淡入淡出，200ms，一次生效覆盖所有 Activity（含返回键）。 -->
+        <item name="android:windowAnimationStyle">@style/MemmonWindowAnimation</item>
+    </style>
+
+    <style name="MemmonWindowAnimation" parent="@android:style/Animation.Activity">
+        <item name="android:activityOpenEnterAnimation">@anim/slide_in_right</item>
+        <item name="android:activityOpenExitAnimation">@anim/slide_out_left</item>
+        <item name="android:activityCloseEnterAnimation">@anim/slide_in_left</item>
+        <item name="android:activityCloseExitAnimation">@anim/slide_out_right</item>
     </style>
 </resources>

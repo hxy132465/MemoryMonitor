@@ -45,6 +45,8 @@ class CleanableView(private val host: ProcessListActivity) : LinearLayout(host) 
     // 展开后的进程/线程数据：仅点开某应用时按需加载，折叠或刷新即丢弃。
     private val expandedKeys = mutableSetOf<String>()
     private val treeCache = mutableMapOf<String, List<ProcScanner.ProcInfo>>()
+    // 每个 key 的树视图只淡入一次（数据到达那次），滚动复用/勾选刷新不重复动画。
+    private val treeAnimated = mutableSetOf<String>()
     private var treeGeneration = 0
 
     /** 扁平显示行：一个应用 + 可选的展开区。 */
@@ -290,6 +292,7 @@ class CleanableView(private val host: ProcessListActivity) : LinearLayout(host) 
         if (expandedKeys.contains(key)) {
             expandedKeys.remove(key)
             treeCache.remove(key)
+            treeAnimated.remove(key)
         } else {
             expandedKeys.add(key)
             if (!treeCache.containsKey(key)) loadTree(key)
@@ -376,6 +379,8 @@ class CleanableView(private val host: ProcessListActivity) : LinearLayout(host) 
                 })
             }
         }
+        // 数据首次到达时淡入一次；滚动复用/勾选刷新不重复动画。
+        if (treeAnimated.add(key)) Anim.fadeIn(wrap)
         return wrap
     }
 
