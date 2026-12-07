@@ -424,7 +424,7 @@ object ProcScanner {
         // ① 首选 dumpsys meminfo —— Scene / 内存快照同款路径。
         //    由 system_server 的 MemBinder 以 system 权限读 smaps 再返回，
         //    Shizuku ADB（shell）权限即可，无需 Root 直接 open /proc/pid/smaps。
-        val dumpMap = readViaDumpsys()
+        val dumpMap = readViaDumpsys(missing)
         result.putAll(dumpMap)
 
         // ② dumpsys 没覆盖到的进程，再试 smaps（Shizuku Root 下可直读）。
@@ -486,24 +486,37 @@ object ProcScanner {
      *      TOTAL PSS:  8,664   TOTAL RSS: 12,345
      * 新版有 TOTAL PSS，旧版只有 TOTAL:。PSS 即「总」，私有/共享用官方口径。
      */
-    private fun readViaDumpsys(): Map<Int, MemBreakdown> {
+    private fun readViaDumpsys(pids: List<Int>): Map<Int, MemBreakdown> {
         dumpErr = ""
-        // 完整输出（含每个进程的详细表格 TOTAL 行，能拿到 Private Dirty/Clean = USS）。
-        // --local 避免遍历 remote heap 拖慢；一次调用拿全部进程，不做每 pid 一次 binder。
-        // 给 20 秒超时：进程多/慢机器上全量 dumpsys 可能超过默认 12 秒。
-        var r = ShellExec.run(arrayOf("/system/bin/dumpsys", "meminfo", "--local"), 20L)
-        var map = parseDumpsysMeminfo(r.stdout)
+        if (pids.isEmpty()) return emptyMap()
+
+        // 提速关键：优先只 dump 关心的进程，而不是无脑全量 dump。
+        // `dumpsys meminfo --local <pid1> <pid2> ...` 让 system_server 只遍历指定进程，
+        // 清理页通常只有几十个候选，比全量（数百进程）快数倍；这也是「五六秒」的主因之一。
+        // 若指定 pid 解析不到（部分 ROM 对多 pid 参数支持不一），再回退全量一次。
+        val wanted = pids.distinct()
+        var map: Map<Int, MemBreakdown> = emptyMap()
+        for (batch in wanted.chunked(32)) {
+            val argv = arrayOf("/system/bin/dumpsys", "meminfo", "--local") +
+                    batch.map { it.toString() }.toTypedArray()
+            val r = ShellExec.run(argv, 20L)
+            map = map + parseDumpsysMeminfo(r.stdout)
+        }
         if (map.isEmpty()) {
-            // 全量超时/被裁（某些 ROM 的 meminfo dump 有 10 秒硬限）：
-            // 退回 -s 摘要模式（只输出 App Summary，极快），用 PSS−System 口径。
-            val r2 = ShellExec.run(arrayOf("/system/bin/dumpsys", "meminfo", "-s", "--local"), 20L)
-            map = parseDumpsysMeminfo(r2.stdout)
+            // 指定 pid 完全拿不到：回退全量一次（含详细表格 TOTAL 行 = USS）。
+            val r = ShellExec.run(arrayOf("/system/bin/dumpsys", "meminfo", "--local"), 20L)
+            map = parseDumpsysMeminfo(r.stdout)
             if (map.isEmpty()) {
-                dumpErr = r.stderr.lineSequence().firstOrNull { it.isNotBlank() }?.trim()?.take(50)
-                    ?: r2.stderr.lineSequence().firstOrNull { it.isNotBlank() }?.trim()?.take(50)
-                    ?: "dumpsys 无输出 (exit ${r.exitCode})"
-            } else {
-                dumpErr = "摘要模式"
+                // 全量超时/被裁：退 -s 摘要模式（只输出 App Summary，极快）。
+                val r2 = ShellExec.run(arrayOf("/system/bin/dumpsys", "meminfo", "-s", "--local"), 20L)
+                map = parseDumpsysMeminfo(r2.stdout)
+                if (map.isEmpty()) {
+                    dumpErr = r.stderr.lineSequence().firstOrNull { it.isNotBlank() }?.trim()?.take(50)
+                        ?: r2.stderr.lineSequence().firstOrNull { it.isNotBlank() }?.trim()?.take(50)
+                        ?: "dumpsys 无输出 (exit ${r.exitCode})"
+                } else {
+                    dumpErr = "摘要模式"
+                }
             }
         }
         return map
@@ -697,12 +710,18 @@ object ProcScanner {
         }
     }
 
-    /** Read utime+stime (jiffies) and oom_score_adj for every process in one shell call. */
+    /**
+     * Read utime+stime (jiffies) and oom_score_adj for every process in one shell call.
+     *
+     * 提速关键：用 shell 内建 `read < file` 读取文件，绝不在循环里 `$(cat ...)`。
+     * 后者每读一个进程就 fork 一次 cat，几百个进程 = 几百次 fork，是"扫描五六秒"
+     * 的头号来源。改成内建 read 后整段仍是"一次 shell 调用、零 fork"，毫秒级完成。
+     */
     private fun readJiffies(): Map<Int, Long> {
         val cmd = "for d in /proc/[0-9]*; do p=\${d##*/}; " +
                 "IFS= read -r line < \"\$d/stat\" 2>/dev/null || continue; " +
                 "rest=\${line#*) }; set -- \$rest; " +
-                "a=\$(cat \"\$d/oom_score_adj\" 2>/dev/null); " +
+                "a=x; IFS= read -r a < \"\$d/oom_score_adj\" 2>/dev/null || a=x; " +
                 "echo \"\$p \$(( \${12:-0} + \${13:-0} )) \${a:-x}\"; done"
         val map = mutableMapOf<Int, Long>()
         val adj = mutableMapOf<Int, Int>()
@@ -736,20 +755,24 @@ object ProcScanner {
      */
     private var fgCache: String? = null
     private var fgCacheAt = 0L
+    /** 前台包缓存有效期：一次扫描/清理操作内多次取前台只跑一次 dumpsys。 */
+    private const val FG_CACHE_MS = 10_000L
 
     fun foregroundPackage(ignoreCache: Boolean = false): String? {
         val now = System.currentTimeMillis()
-        // 3s cache: preview and clean happen within the same user action, so a
-        // cached hit avoids running the (slow) dumpsys twice. 临时保活必须锁定
-        // "此刻"的前台，调用方传 ignoreCache=true 绕过缓存，避免拿到旧应用。
-        if (!ignoreCache) fgCache?.let { if (now - fgCacheAt < 3000L) return it }
-        val a = ShellExec.run(arrayOf("sh", "-c",
-            "dumpsys activity activities 2>/dev/null | grep -E 'mResumedActivity|topResumedActivity|mFocusedActivity' | head -n 1"))
-        var pkg = parsePkg(a.stdout)
-        if (pkg == null) {
-            val w = ShellExec.run(arrayOf("sh", "-c",
-                "dumpsys window 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' | head -n 1"))
-            pkg = parsePkg(w.stdout)
+        // 提速 + 去重：预览/过滤/清理/扫描在同一次用户操作里会连续取前台，
+        // 缓存延长到 10s 可避免每一次都跑重量级 dumpsys（这是"扫描慢"的另一主因）。
+        // 临时保活要锁定「此刻」前台，调用方传 ignoreCache=true 绕过缓存。
+        if (!ignoreCache) fgCache?.let { if (now - fgCacheAt < FG_CACHE_MS) return it }
+        // dumpsys window 只 dump 窗口栈，比 dumpsys activity activities 快得多；
+        // 且 mCurrentFocus 正是用户此刻看到的应用。先跑它，拿不到再退回 activity。
+        val w = ShellExec.run(arrayOf("sh", "-c",
+            "dumpsys window 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' | head -n 1"))
+        var pkg = parsePkg(w.stdout)
+        if (pkg == null || pkg == "null") {
+            val a = ShellExec.run(arrayOf("sh", "-c",
+                "dumpsys activity activities 2>/dev/null | grep -E 'mResumedActivity|topResumedActivity|mFocusedActivity' | head -n 1"))
+            pkg = parsePkg(a.stdout)
         }
         fgCache = pkg
         fgCacheAt = now

@@ -305,8 +305,10 @@ class AllProcessView(private val host: ProcessListActivity) : LinearLayout(host)
                 val fg = ProcScanner.foregroundPackage()
                 // 边扫边显示：先清空，扫描回调收集批次；渲染时按「递增延迟」逐批追加。
                 // 关键：不能全部用 handler.post —— 扫描很快时所有 post 会挤在同一帧里，
-                // 主线程只绘制最后一帧，肉眼看不到渐进。给每批递增 40ms 延迟，强制
+                // 主线程只绘制最后一帧，肉眼看不到渐进。给每批一个小的递增延迟，强制
                 // 每批跨越多帧，才能看到列表逐批增长。默认排序即「扫描顺序」，不跳动。
+                // 提速：步长 40ms→12ms、每批 8→12 个，既保留渐进观感，又把收尾延迟
+                // 从「批次数×40ms」压到「批次数×12ms」，不再人为拖慢整次扫描。
                 handler.post {
                     if (host.isFinishing || host.isDestroyed) return@post
                     processes = emptyList()
@@ -314,7 +316,7 @@ class AllProcessView(private val host: ProcessListActivity) : LinearLayout(host)
                 }
                 val batch = ArrayList<ProcScanner.Proc>()
                 val batchSeq = java.util.concurrent.atomic.AtomicInteger()
-                val stepMs = 40L
+                val stepMs = 12L
                 fun flushBatch() {
                     if (batch.isEmpty()) return
                     val chunk = ArrayList(batch)
@@ -328,7 +330,7 @@ class AllProcessView(private val host: ProcessListActivity) : LinearLayout(host)
                 }
                 val scanned = ProcScanner.scan(host.packageManager, am) { proc ->
                     batch.add(proc)
-                    if (batch.size >= 8) flushBatch()   // 每 8 个一批
+                    if (batch.size >= 12) flushBatch()   // 每 12 个一批
                 }
                 flushBatch()   // 不足一批的余量
                 val enriched = ProcScanner.withBreakdowns(scanned)

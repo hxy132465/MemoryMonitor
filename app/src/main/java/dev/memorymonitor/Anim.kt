@@ -80,35 +80,35 @@ object Anim {
         }
     }
 
-    /** 按下：立即缩小（无延迟）。 */
+    /**
+     * 按下：立即变暗反馈（按下瞬间即生效）。
+     *
+     * 关键：绝不再用 scaleX/scaleY 缩放包含文字的 View —— 缩放会把 TextView 的
+     * 字在纵向压扁，正是"清理按钮把字压扁"的根因。alpha 不改变字形，反馈同样明确。
+     */
     fun pressDown(view: View) {
         if (!enabled(view.context)) return
-        view.animate().scaleX(0.93f).scaleY(0.93f)
-            .setDuration(DUR_FAST).setInterpolator(DecelerateInterpolator()).start()
+        view.animate().alpha(0.78f)
+            .setDuration(90).setInterpolator(DecelerateInterpolator()).start()
     }
 
-    /** 松手：弹回原尺寸。 */
+    /** 松手：恢复不透明。 */
     fun pressUp(view: View) {
         if (!enabled(view.context)) return
-        view.animate().scaleX(1f).scaleY(1f)
-            .setDuration(DUR_FAST).setInterpolator(DecelerateInterpolator()).start()
+        view.animate().alpha(1f)
+            .setDuration(120).setInterpolator(DecelerateInterpolator()).start()
     }
 
-    /** 兼容旧调用：一次性「缩小再弹回」（松手后才播的场景仍可用）。 */
+    /** 兼容旧调用：一次性「变暗再恢复」（松手后才播的场景仍可用）。 */
     fun press(view: View?) {
         val v = view ?: return
         if (!enabled(v.context)) return
         v.animate()
-            .scaleX(0.94f)
-            .scaleY(0.94f)
+            .alpha(0.78f)
             .setDuration(DUR_FAST)
             .setInterpolator(DecelerateInterpolator())
             .withEndAction {
-                v.animate()
-                    .scaleX(1f)
-                    .scaleY(1f)
-                    .setDuration(DUR_FAST)
-                    .start()
+                v.animate().alpha(1f).setDuration(DUR_FAST).start()
             }
             .start()
     }
