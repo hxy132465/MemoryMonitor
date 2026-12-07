@@ -103,9 +103,11 @@ class CleanableView(private val host: ProcessListActivity) : LinearLayout(host) 
         }
         h.name.text = p.label
         h.sub.text = p.identifier
-        h.rss.text = "总 ${MemoryReader.formatKb(p.rssKb)}"
+        // 口径：总 = PSS 分摊；独立 = Private（清理可回收）；共享 = PSS−Private。
+        // 三者恒满足 独立 + 共享 = 总，且跨进程相加不重复。
+        h.rss.text = "总 ${MemoryReader.formatKb(p.totalKb)}"
         h.privateMem.text = "独立 ${mem(p, p.breakdown.privateKb)}"
-        h.sharedMem.text = "共享 ${mem(p, p.breakdown.sharedKb)}"
+        h.sharedMem.text = "共享 ${mem(p, p.breakdown.sharedPssKb)}"
         val isExpanded = expandedKeys.contains(key)
         h.expand.text = if (isExpanded) "▾" else "▸"
         h.expand.setOnClickListener { toggleExpand(key) }
@@ -214,7 +216,7 @@ class CleanableView(private val host: ProcessListActivity) : LinearLayout(host) 
 
     /** 读不到细分内存时显示 —，不显示误导性的 0；读到 0 就是 0（用 valid 区分）。 */
     private fun mem(p: ProcScanner.Proc, kb: Long): String =
-        if (!p.breakdown.valid) "—" else MemoryReader.formatKb(kb)
+        if (!p.breakdown.usable) "—" else MemoryReader.formatKb(kb)
 
     // ---- 数据 ----
 
@@ -388,16 +390,24 @@ class CleanableView(private val host: ProcessListActivity) : LinearLayout(host) 
 
     private fun updateStats() {
         val sel = selectedItems()
-        val rss = sel.sumOf { it.rssKb }
-        val anyValid = sel.any { it.breakdown.valid }
-        val priv = sel.sumOf { it.breakdown.privateKb }
-        val shared = sel.sumOf { it.breakdown.sharedKb }
+        // 只统计细分真正可用的项：否则「总」把无法细分的进程也算进来、
+        // 「独立/共享」却为 0，就会出现「总 ≠ 独立+共享」的错觉。
+        val valid = sel.filter { it.breakdown.usable }
+        val total = valid.sumOf { it.breakdown.totalKb }   // PSS 分摊，跨进程加总不重复
+        val priv = valid.sumOf { it.breakdown.privateKb }  // 独占页：清理后可直接回收
+        val shared = valid.sumOf { it.breakdown.sharedPssKb }
+        val unknown = sel.size - valid.size
         tvStats.text = if (items.isEmpty() && loadedOnce) {
             "无候选进程：普通模式权限受限，请授权 Shizuku 后点「刷新」"
+        } else if (valid.isEmpty()) {
+            "已选 ${sel.size} / ${items.size} 项 · 细分不可用（行内「总」为 RSS，需 Shizuku 授权后刷新）"
         } else {
-            "已选 ${sel.size} / ${items.size} 项 · 总 ${MemoryReader.formatKb(rss)} · " +
-                    "独立 ${if (anyValid) MemoryReader.formatKb(priv) else "—"} · " +
-                    "共享 ${if (anyValid) MemoryReader.formatKb(shared) else "—"}"
+            buildString {
+                append("已选 ${sel.size} / ${items.size} 项 · 合计 ${MemoryReader.formatKb(total)}")
+                append(" · 独立 ${MemoryReader.formatKb(priv)}（可回收）")
+                append(" · 共享 ${MemoryReader.formatKb(shared)}")
+                if (unknown > 0) append(" · $unknown 项细分不可用")
+            }
         }
         btnClean.text = "清理所选 (${sel.size})"
         btnClean.isEnabled = sel.isNotEmpty() && !cleaning
@@ -425,7 +435,9 @@ class CleanableView(private val host: ProcessListActivity) : LinearLayout(host) 
 
         val snap = RedundantCleaner.Preview(
             count = sel.size,
-            kb = sel.sumOf { it.rssKb },
+            // 预计可释放：用独立内存（Private）估算——共享页要等所有引用进程都退出
+            // 才真正还回系统，按 RSS 算会明显虚高。细分不可用时回退 RSS。
+            kb = sel.sumOf { if (it.breakdown.usable) it.breakdown.privateKb else it.rssKb },
             packages = sel.map { it.key() },
             pkgRss = sel.associate { it.key() to it.rssKb },
             pkgLabel = sel.associate { it.key() to it.label }

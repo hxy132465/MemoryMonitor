@@ -39,7 +39,26 @@ object ProcScanner {
         val privateKb: Long = 0,
         val sharedKb: Long = 0,
         val valid: Boolean = false
-    )
+    ) {
+        /**
+         * 分摊到本进程的共享内存 = Pss − Private。
+         *
+         * Shared_Clean/Shared_Dirty 是「该进程映射了多少共享页」的视角值：framework、libc、
+         * libart 这些库被几十个进程同时映射，每个进程都会把它整份算进来，跨进程相加会
+         * 重复几十倍（实测 systemui 映射 121MB，实际只分摊 10MB）。Pss 已按引用进程数
+         * 均摊，减掉独占的 Private 就是「真正该算给它的共享部分」，可加、不重复。
+         */
+        val sharedPssKb: Long get() = (pssKb - privateKb).coerceAtLeast(0L)
+
+        /**
+         * 展示用总量：优先 PSS（分摊、可加），PSS 缺失时回退 Private+Shared（此时等于 RSS）。
+         * 保证 独立 + 共享 = 总量，三个数字永远自洽。
+         */
+        val totalKb: Long get() = if (pssKb > 0L) pssKb else privateKb + sharedKb
+
+        /** 细分是否真正可用：读到了 smaps 且至少有一项非零。 */
+        val usable: Boolean get() = valid && totalKb > 0L
+    }
 
     data class Proc(
         val pid: Int,
@@ -58,6 +77,13 @@ object ProcScanner {
         /** The package / process identifier shown as the second line. */
         val identifier: String
             get() = packageName ?: processName.ifBlank { comm }
+
+        /**
+         * 展示、排序、配色统一使用的内存口径：细分可用时取 PSS（分摊值），
+         * 否则回退 ps 的 RSS。避免列表按 RSS 排序、行内却显示 PSS 导致顺序错乱。
+         */
+        val totalKb: Long
+            get() = if (breakdown.usable) breakdown.totalKb else rssKb
     }
 
     data class Detail(
@@ -365,17 +391,18 @@ object ProcScanner {
         if (missing.isEmpty()) return result
 
         // 关键提速：一次 awk 处理整批文件（而非每 pid fork 一个 awk）。
-        // awk 用 FILENAME 提取 pid，FNR==1 时结算上一个文件，全程只启动一个 awk 进程。
+        // 用 FILENAME 变化结算上一个文件：空文件不会触发任何记录，因此不会把上一个
+        // 进程的数值错记到它头上（旧写法用 FNR==1，遇空文件会错位）。
         // 分批 48 个控制命令行长度；优先 smaps_rollup，缺失回退 smaps。
         for (batch in missing.chunked(48)) {
             val cmd = StringBuilder()
             cmd.append("awk '")
-            cmd.append("FNR==1{if(NR>1)printf \"%s %d %d %d %d\\n\",p,rss,pss,pc+pd,sc+sd;")
-            cmd.append("n=split(FILENAME,b,\"/\");p=b[n-1];rss=pss=pc=pd=sc=sd=0} ")
+            cmd.append("FILENAME!=last{if(last!=\"\")printf \"%s %d %d %d %d\\n\",p,rss,pss,pc+pd,sc+sd;")
+            cmd.append("last=FILENAME;n=split(FILENAME,b,\"/\");p=b[n-1];rss=pss=pc=pd=sc=sd=0} ")
             cmd.append("/^Rss:/{rss+=\$2} /^Pss:/{pss+=\$2} ")
             cmd.append("/^Private_Clean:/{pc+=\$2} /^Private_Dirty:/{pd+=\$2} ")
             cmd.append("/^Shared_Clean:/{sc+=\$2} /^Shared_Dirty:/{sd+=\$2} ")
-            cmd.append("END{if(NR>0)printf \"%s %d %d %d %d\\n\",p,rss,pss,pc+pd,sc+sd}' ")
+            cmd.append("END{if(last!=\"\")printf \"%s %d %d %d %d\\n\",p,rss,pss,pc+pd,sc+sd}' ")
             // 只把可读的 smaps_rollup / smaps 路径交给 awk，避免读到权限拒绝的文件。
             cmd.append("\$(for p in ${batch.joinToString(" ")}; do ")
             cmd.append("f=/proc/\$p/smaps_rollup; [ -r \"\$f\" ] || f=/proc/\$p/smaps; [ -r \"\$f\" ] && printf \"%s \" \"\$f\"; done) 2>/dev/null")
@@ -384,12 +411,18 @@ object ProcScanner {
                 val parts = line.trim().split(Regex("\\s+"))
                 if (parts.size < 5) continue
                 val pid = parts[0].toIntOrNull() ?: continue
+                val rss = parts[1].toLongOrNull() ?: 0L
+                val pss = parts[2].toLongOrNull() ?: 0L
+                val priv = parts[3].toLongOrNull() ?: 0L
+                val shared = parts[4].toLongOrNull() ?: 0L
                 val bd = MemBreakdown(
-                    rssKb = parts[1].toLongOrNull() ?: 0L,
-                    pssKb = parts[2].toLongOrNull() ?: 0L,
-                    privateKb = parts[3].toLongOrNull() ?: 0L,
-                    sharedKb = parts[4].toLongOrNull() ?: 0L,
-                    valid = true
+                    rssKb = rss,
+                    pssKb = pss,
+                    privateKb = priv,
+                    sharedKb = shared,
+                    // 全 0 说明只读到空映射（权限受限或进程已退出），按不可用处理，
+                    // 避免 UI 把「读不到」当成「占用 0」。
+                    valid = (rss > 0L || pss > 0L || priv + shared > 0L)
                 )
                 result[pid] = bd
             }
@@ -405,9 +438,11 @@ object ProcScanner {
     /**
      * 给一批 Proc 填充内存细分（原地返回新列表，Proc 是不可变 data class）。
      *
-     * 读到 smaps 时，用同源同刻的 smaps Rss 覆盖 ps 的 rss："总/独立/共享/PSS"
-     * 因此来自同一次读取，数字自洽；仅当 smaps Rss 异常偏小（<ps 的一半，说明
-     * 因权限只覆盖到部分映射）才保留 ps 值，避免"总内存"倒退。
+     * 读到 smaps 时，用同源同刻的 smaps Rss 覆盖 ps 的 rss：RSS / 独立 / 共享 / PSS
+     * 因此来自同一次读取，Rss ≡ Private+Shared 恒成立，明细永远自洽。
+     *
+     * 不再用「smaps Rss 是否 ≥ ps 的一半」做取舍——那种混用会让总量与明细来自
+     * 两个数据源两个时刻，正是此前「总 ≠ 独立+共享」的根源。
      */
     fun withBreakdowns(procs: List<Proc>): List<Proc> {
         if (procs.isEmpty()) return procs
@@ -419,9 +454,8 @@ object ProcScanner {
         }
         return procs.map { p ->
             val bd = map[p.pid]
-            if (bd != null && bd.valid) {
-                val authoritativeRss = if (bd.rssKb >= p.rssKb / 2) bd.rssKb else p.rssKb
-                p.copy(rssKb = authoritativeRss, breakdown = bd)
+            if (bd != null && bd.usable) {
+                p.copy(rssKb = if (bd.rssKb > 0L) bd.rssKb else p.rssKb, breakdown = bd)
             } else p
         }
     }

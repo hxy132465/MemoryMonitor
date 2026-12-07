@@ -85,11 +85,14 @@ class AllProcessView(private val host: ProcessListActivity) : LinearLayout(host)
             // 明确标出系统/用户，避免"看着像用户应用却被归到系统"的困惑
             val kind = if (p.isSystem) "系统" else "用户"
             h.sub.text = "$kind · ${p.identifier} · PID ${p.pid} · CPU ${String.format("%.1f%%", p.cpu)}"
-            h.mem.text = "总 ${MemoryReader.formatKb(p.rssKb)}"
+            // 口径：总 = PSS（按引用进程数分摊，跨进程可加不重复）；
+            // 独立 = Private（独占，清理即可回收）；共享 = PSS − Private（分摊份额）。
+            // 三者恒满足 独立 + 共享 = 总，不会再出现「总对不上明细」。
+            h.mem.text = "总 ${MemoryReader.formatKb(p.totalKb)}"
             h.privateMem.text = "独 ${detailMem(p, p.breakdown.privateKb)}"
-            h.sharedMem.text = "享 ${detailMem(p, p.breakdown.sharedKb)}"
+            h.sharedMem.text = "享 ${detailMem(p, p.breakdown.sharedPssKb)}"
             // Memory bar: two weight-based views, foreground takes the ratio.
-            val ratio = (p.rssKb.toFloat() / maxRssKb.coerceAtLeast(1)).coerceIn(0f, 1f)
+            val ratio = (p.totalKb.toFloat() / maxRssKb.coerceAtLeast(1)).coerceIn(0f, 1f)
             h.barFill.layoutParams = LayoutParams(0, h.barHeight, ratio.coerceAtLeast(0.001f))
             h.barRest.layoutParams = LayoutParams(0, h.barHeight, (1f - ratio).coerceAtLeast(0.001f))
             h.barFill.setBackgroundColor(memColor(p))
@@ -344,7 +347,7 @@ class AllProcessView(private val host: ProcessListActivity) : LinearLayout(host)
             val modeOk = when (filterMode) {
                 1 -> !p.isSystem
                 2 -> p.isSystem
-                3 -> p.rssKb >= 50 * 1024
+                3 -> p.totalKb >= 50 * 1024
                 else -> true
             }
             val q = query
@@ -356,7 +359,7 @@ class AllProcessView(private val host: ProcessListActivity) : LinearLayout(host)
             modeOk && textOk
         }
         return when (sortMode) {
-            0 -> filtered.sortedByDescending { it.rssKb }
+            0 -> filtered.sortedByDescending { it.totalKb }
             1 -> filtered.sortedByDescending { it.cpu }
             else -> filtered.sortedBy { it.label.lowercase() }
         }
@@ -364,7 +367,7 @@ class AllProcessView(private val host: ProcessListActivity) : LinearLayout(host)
 
     private fun renderList() {
         shown = visibleProcesses()
-        maxRssKb = shown.maxOfOrNull { it.rssKb } ?: 1L
+        maxRssKb = shown.maxOfOrNull { it.totalKb } ?: 1L
         tvSummary.text = if (processes.isEmpty()) {
             if (scanDone) {
                 "未读到进程：普通模式权限受限，请授权 Shizuku 后点「刷新」"
@@ -374,7 +377,15 @@ class AllProcessView(private val host: ProcessListActivity) : LinearLayout(host)
         } else {
             val sysCount = processes.count { it.isSystem }
             val userCount = processes.size - sysCount
-            "显示 ${shown.size} / ${processes.size} 个进程（系统 $sysCount · 用户 $userCount）· 点击看详情 · 长按保活"
+            // 细分读不到时（普通模式受 ptrace 限制），「总」其实回退成了 RSS，
+            // 必须如实说明口径，不能挂着 PSS 的说法显示 RSS 数字。
+            val anyBreakdown = shown.any { it.breakdown.usable }
+            val basis = if (anyBreakdown) {
+                "口径：总 = PSS 分摊 ＝ 独立 + 共享（跨进程相加不重复）"
+            } else {
+                "口径：细分需 Shizuku 授权；当前「总」为 RSS，含共享页会偏大"
+            }
+            "显示 ${shown.size} / ${processes.size} 个进程（系统 $sysCount · 用户 $userCount）· 点击详情 · 长按保活\n$basis"
         }
         listAdapter.notifyDataSetChanged()
     }
@@ -423,10 +434,11 @@ class AllProcessView(private val host: ProcessListActivity) : LinearLayout(host)
                     "包名" to (p.packageName ?: "—"),
                     "进程名" to p.processName.ifBlank { p.comm },
                     "PID" to p.pid.toString(),
-                    "内存 (RSS)" to MemoryReader.formatKb(p.rssKb),
-                    "独立内存 (USS)" to detailMem(p, p.breakdown.privateKb),
-                    "共享内存 (Shared)" to detailMem(p, p.breakdown.sharedKb),
-                    "比例分摊 (PSS)" to detailMem(p, p.breakdown.pssKb),
+                    "合计内存 (PSS 分摊)" to MemoryReader.formatKb(p.totalKb),
+                    "独立内存 (Private)" to detailMem(p, p.breakdown.privateKb),
+                    "共享内存 (PSS−独立)" to detailMem(p, p.breakdown.sharedPssKb),
+                    "驻留内存 (RSS 含共享)" to MemoryReader.formatKb(p.rssKb),
+                    "共享映射量 (多进程重复)" to detailMem(p, p.breakdown.sharedKb),
                     "CPU 占用" to String.format("%.1f%%", p.cpu),
                     "内核名称" to p.comm,
                     "线程数" to d.threads.ifBlank { "—" },
@@ -570,11 +582,12 @@ class AllProcessView(private val host: ProcessListActivity) : LinearLayout(host)
     // ---- 小工具 ----
 
     private fun detailMem(p: ProcScanner.Proc, kb: Long): String =
-        if (!p.breakdown.valid) "—" else MemoryReader.formatKb(kb)
+        if (!p.breakdown.usable) "—" else MemoryReader.formatKb(kb)
 
+    // 阈值按 PSS 口径设定：PSS 通常只有 RSS 的 1/2~1/3，不能沿用 RSS 的阈值。
     private fun memColor(p: ProcScanner.Proc): Int = when {
-        p.rssKb > 300 * 1024 -> Color.parseColor("#EF5350")
-        p.rssKb > 150 * 1024 -> Color.parseColor("#FFA726")
+        p.totalKb > 200 * 1024 -> Color.parseColor("#EF5350")
+        p.totalKb > 100 * 1024 -> Color.parseColor("#FFA726")
         else -> Color.parseColor("#66BB6A")
     }
 

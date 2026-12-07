@@ -88,10 +88,29 @@ object RedundantCleaner {
         return eligible
             .groupBy { it.packageName!! }
             .map { (_, group) ->
-                val lead = group.maxByOrNull { it.rssKb }!!
-                if (group.size == 1) lead else lead.copy(rssKb = group.sumOf { it.rssKb })
+                val lead = group.maxByOrNull { it.totalKb }!!
+                if (group.size == 1) lead else {
+                    // 合并同一应用的多个进程（主进程 + :push / :remote / :sandbox）：
+                    // 总量与细分必须一起累加，否则会出现「总 = 全部进程之和，
+                    // 独立/共享却只有主进程」——明细凭空少一大截，正是用户看到的错乱。
+                    val rss = group.sumOf { it.rssKb }
+                    val pss = group.sumOf { it.breakdown.pssKb }
+                    val priv = group.sumOf { it.breakdown.privateKb }
+                    val sharedRaw = group.sumOf { it.breakdown.sharedKb }
+                    val anyValid = group.any { it.breakdown.usable }
+                    val merged = if (anyValid) {
+                        ProcScanner.MemBreakdown(
+                            rssKb = rss, pssKb = pss, privateKb = priv,
+                            sharedKb = sharedRaw, valid = true
+                        )
+                    } else lead.breakdown
+                    lead.copy(
+                        rssKb = if (rss > 0L) rss else lead.rssKb,
+                        breakdown = merged
+                    )
+                }
             }
-            .sortedByDescending { it.rssKb }
+            .sortedByDescending { it.totalKb }
     }
 
     /** Both groups, de-duplicated by package, sorted by memory. Excludes foreground. */
@@ -146,7 +165,7 @@ object RedundantCleaner {
 
     /** Kept for compatibility with callers that only want system apps. */
     fun candidates(pm: PackageManager, am: ActivityManager, selfPid: Int): List<ProcScanner.Proc> =
-        cachedSystemCandidates(pm, am, selfPid).sortedByDescending { it.rssKb }
+        cachedSystemCandidates(pm, am, selfPid).sortedByDescending { it.totalKb }
 
     /** Scan and clean in one shot — used by the tile and process-page callers. */
     fun clean(context: Context): Result = cleanSnapshot(preview(context))
@@ -196,7 +215,7 @@ object RedundantCleaner {
             .filter { selection[it.packageName] != false }
         val byPkg: Map<String, Long> = targets
             .groupBy { it.packageName ?: it.pid.toString() }
-            .mapValues { (_, group) -> group.maxOfOrNull { it.rssKb } ?: 0L }
+            .mapValues { (_, group) -> group.sumOf { it.totalKb } }
         // 应用名只在展开勾选列表时查一次，随快照一起带过去；查不到的包名原样显示。
         val labels = byPkg.keys.associateWith { pkg ->
             runCatching {

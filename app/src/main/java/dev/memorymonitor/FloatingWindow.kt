@@ -690,7 +690,7 @@ class FloatingWindow(
 
     /** 读不到细分内存时显示 —，不显示误导性的 0；读到 0 就是 0（用 valid 区分）。 */
     private fun mem(p: ProcScanner.Proc, kb: Long): String =
-        if (!p.breakdown.valid) "—" else MemoryReader.formatKb(kb)
+        if (!p.breakdown.usable) "—" else MemoryReader.formatKb(kb)
 
     /** 短生命周期线程扫描候选 + 补细分，主线程更新列表。 */
     private fun scanClean(forceRefresh: Boolean = false) {
@@ -815,7 +815,8 @@ class FloatingWindow(
             h.check.isChecked = selection[k] != false
             h.name.text = p.label
             h.sub.text = p.identifier
-            h.memLine.text = "总 ${MemoryReader.formatKb(p.rssKb)}\n独 ${mem(p, p.breakdown.privateKb)} · 享 ${mem(p, p.breakdown.sharedKb)}"
+            // 总=PSS 分摊，共享=PSS−独立，保证 独+享=总 且跨进程可加。
+            h.memLine.text = "总 ${MemoryReader.formatKb(p.totalKb)}\n独 ${mem(p, p.breakdown.privateKb)} · 享 ${mem(p, p.breakdown.sharedPssKb)}"
             val isExpanded = expandedKeys.contains(k)
             h.expand.text = if (isExpanded) "▾" else "▸"
             h.root.setOnClickListener {
@@ -952,13 +953,23 @@ class FloatingWindow(
 
     private fun updateCleanStats() {
         val sel = selectedItems()
-        val rss = sel.sumOf { it.rssKb }
-        val anyValid = sel.any { it.breakdown.valid }
-        val priv = sel.sumOf { it.breakdown.privateKb }
-        val shared = sel.sumOf { it.breakdown.sharedKb }
-        tvCleanStats?.text = "已选 ${sel.size}/${cleanItems.size} · 总 ${MemoryReader.formatKb(rss)} · " +
-                "独 ${if (anyValid) MemoryReader.formatKb(priv) else "—"} · " +
-                "享 ${if (anyValid) MemoryReader.formatKb(shared) else "—"}"
+        // 与清理页同口径：只统计细分可用的项，总=PSS 分摊，独立=Private，共享=PSS−独立。
+        // 这样跨进程相加不会因共享页重复而虚高，也保证 总 = 独立 + 共享。
+        val valid = sel.filter { it.breakdown.usable }
+        val total = valid.sumOf { it.breakdown.totalKb }
+        val priv = valid.sumOf { it.breakdown.privateKb }
+        val shared = valid.sumOf { it.breakdown.sharedPssKb }
+        val unknown = sel.size - valid.size
+        tvCleanStats?.text = if (valid.isEmpty()) {
+            "已选 ${sel.size}/${cleanItems.size} · 细分不可用（总为 RSS）"
+        } else {
+            buildString {
+                append("已选 ${sel.size}/${cleanItems.size} · 合计 ${MemoryReader.formatKb(total)}")
+                append(" · 独 ${MemoryReader.formatKb(priv)}")
+                append(" · 享 ${MemoryReader.formatKb(shared)}")
+                if (unknown > 0) append(" · $unknown 项无细分")
+            }
+        }
         btnDoClean?.text = "清理所选 (${sel.size})"
         btnDoClean?.isEnabled = sel.isNotEmpty() && !cleaning
         btnSelectAll?.text = if (cleanItems.isNotEmpty() && sel.size == cleanItems.size) "全不选" else "全选"
@@ -985,7 +996,9 @@ class FloatingWindow(
 
         val snap = RedundantCleaner.Preview(
             count = sel.size,
-            kb = sel.sumOf { it.rssKb },
+            // 预计可释放：用独立内存（Private）估算——共享页要等所有引用进程都退出
+            // 才真正还回系统，按 RSS 算会明显虚高。细分不可用时回退 RSS。
+            kb = sel.sumOf { if (it.breakdown.usable) it.breakdown.privateKb else it.rssKb },
             packages = sel.map { key(it) },
             pkgRss = sel.associate { key(it) to it.rssKb },
             pkgLabel = sel.associate { key(it) to it.label }
