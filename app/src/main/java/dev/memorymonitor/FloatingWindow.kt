@@ -956,6 +956,7 @@ class FloatingWindow(
         // 与清理页同口径：只统计细分可用的项，总=PSS 分摊，独立=Private，共享=PSS−独立。
         // 这样跨进程相加不会因共享页重复而虚高，也保证 总 = 独立 + 共享。
         val valid = sel.filter { it.breakdown.usable }
+        val anyPss = valid.any { it.breakdown.pssBased }
         val total = valid.sumOf { it.breakdown.totalKb }
         val priv = valid.sumOf { it.breakdown.privateKb }
         val shared = valid.sumOf { it.breakdown.sharedPssKb }
@@ -967,6 +968,7 @@ class FloatingWindow(
                 append("已选 ${sel.size}/${cleanItems.size} · 合计 ${MemoryReader.formatKb(total)}")
                 append(" · 独 ${MemoryReader.formatKb(priv)}")
                 append(" · 享 ${MemoryReader.formatKb(shared)}")
+                if (!anyPss) append("（映射口径）")
                 if (unknown > 0) append(" · $unknown 项无细分")
             }
         }

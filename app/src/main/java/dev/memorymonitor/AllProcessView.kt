@@ -377,13 +377,24 @@ class AllProcessView(private val host: ProcessListActivity) : LinearLayout(host)
         } else {
             val sysCount = processes.count { it.isSystem }
             val userCount = processes.size - sysCount
-            // 细分读不到时（普通模式受 ptrace 限制），「总」其实回退成了 RSS，
-            // 必须如实说明口径，不能挂着 PSS 的说法显示 RSS 数字。
-            val anyBreakdown = shown.any { it.breakdown.usable }
-            val basis = if (anyBreakdown) {
-                "口径：总 = PSS 分摊 ＝ 独立 + 共享（跨进程相加不重复）"
-            } else {
-                "口径：细分需 Shizuku 授权；当前「总」为 RSS，含共享页会偏大"
+            // 细分的口径分三种，必须如实说明，不能拿映射口径冒充 PSS：
+            //  - smaps / 官方 API：PSS 分摊，跨进程可加
+            //  - statm 兜底：RSS 映射口径，单行自洽但跨进程相加会重复
+            //  - 完全没有：只显示 RSS 总量，独/享留横杠
+            val usable = shown.filter { it.breakdown.usable }
+            val pssCount = usable.count { it.breakdown.pssBased }
+            val mapCount = usable.size - pssCount
+            val anyPss = pssCount > 0
+            val basis = when {
+                anyPss -> "口径：总 = PSS 分摊 ＝ 独立 + 共享（跨进程相加不重复）"
+                usable.isNotEmpty() ->
+                    "口径：总 = RSS ＝ 独立 + 共享（映射口径，跨进程相加会重复；授权 Shizuku 可升级为 PSS 分摊）"
+                else -> "口径：细分需 Shizuku 授权；当前「总」为 RSS，含共享页会偏大"
+            } + when {
+                usable.isEmpty() -> ""
+                mapCount == 0 -> "　[PSS $pssCount 项]"
+                pssCount == 0 -> "　[映射 $mapCount 项]"
+                else -> "　[PSS $pssCount 项 · 映射 $mapCount 项]"
             }
             "显示 ${shown.size} / ${processes.size} 个进程（系统 $sysCount · 用户 $userCount）· 点击详情 · 长按保活\n$basis"
         }
@@ -430,15 +441,18 @@ class AllProcessView(private val host: ProcessListActivity) : LinearLayout(host)
                 header.addView(titleBox, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
                 box.addView(header)
 
+                val pssBased = p.breakdown.pssBased
                 val rows = listOf(
                     "包名" to (p.packageName ?: "—"),
                     "进程名" to p.processName.ifBlank { p.comm },
                     "PID" to p.pid.toString(),
-                    "合计内存 (PSS 分摊)" to MemoryReader.formatKb(p.totalKb),
+                    "合计内存 (${if (pssBased) "PSS 分摊" else "RSS 映射口径"})" to MemoryReader.formatKb(p.totalKb),
                     "独立内存 (Private)" to detailMem(p, p.breakdown.privateKb),
-                    "共享内存 (PSS−独立)" to detailMem(p, p.breakdown.sharedPssKb),
-                    "驻留内存 (RSS 含共享)" to MemoryReader.formatKb(p.rssKb),
-                    "共享映射量 (多进程重复)" to detailMem(p, p.breakdown.sharedKb),
+                    "共享内存 (${if (pssBased) "PSS−独立" else "映射口径"})" to detailMem(p, p.breakdown.sharedPssKb),
+                    "驻留内存 (RSS 含共享)" to MemoryReader.formatKb(p.rssKb)
+                ) + (if (pssBased) listOf(
+                    "共享映射量 (多进程重复)" to detailMem(p, p.breakdown.sharedKb)
+                ) else emptyList()) + listOf(
                     "CPU 占用" to String.format("%.1f%%", p.cpu),
                     "内核名称" to p.comm,
                     "线程数" to d.threads.ifBlank { "—" },

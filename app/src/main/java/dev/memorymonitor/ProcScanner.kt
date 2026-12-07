@@ -38,17 +38,26 @@ object ProcScanner {
         val pssKb: Long = 0,
         val privateKb: Long = 0,
         val sharedKb: Long = 0,
-        val valid: Boolean = false
+        val valid: Boolean = false,
+        /**
+         * 数据来源是否 PSS 口径（smaps / ActivityManager 官方 API）。
+         * false 表示来自 statm 的映射口径：共享页包含各进程重复映射的库页，
+         * 单行仍满足「总 = 独立 + 共享」，但跨进程相加会重复，UI 必须标注。
+         */
+        val pssBased: Boolean = false
     ) {
         /**
-         * 分摊到本进程的共享内存 = Pss − Private。
+         * 分摊到本进程的共享内存。
          *
-         * Shared_Clean/Shared_Dirty 是「该进程映射了多少共享页」的视角值：framework、libc、
-         * libart 这些库被几十个进程同时映射，每个进程都会把它整份算进来，跨进程相加会
-         * 重复几十倍（实测 systemui 映射 121MB，实际只分摊 10MB）。Pss 已按引用进程数
-         * 均摊，减掉独占的 Private 就是「真正该算给它的共享部分」，可加、不重复。
+         * PSS 口径：Pss − Private。Shared_Clean/Shared_Dirty 是「该进程映射了多少共享页」
+         * 的视角值：framework、libc、libart 被几十个进程同时映射，每个进程都会整份算进来，
+         * 跨进程相加会重复几十倍（实测 systemui 映射 121MB，实际只分摊 10MB）。
+         *
+         * 非 PSS 口径（无 Shizuku 时的 statm 兜底）：直接返回 sharedKb，
+         * 让「独立 + 共享 = 总」继续成立，同时在界面上标明这是映射口径。
          */
-        val sharedPssKb: Long get() = (pssKb - privateKb).coerceAtLeast(0L)
+        val sharedPssKb: Long
+            get() = if (pssBased) (pssKb - privateKb).coerceAtLeast(0L) else sharedKb
 
         /**
          * 展示用总量：优先 PSS（分摊、可加），PSS 缺失时回退 Private+Shared（此时等于 RSS）。
@@ -390,49 +399,112 @@ object ProcScanner {
         }
         if (missing.isEmpty()) return result
 
-        // 关键提速：一次 awk 处理整批文件（而非每 pid fork 一个 awk）。
-        // 用 FILENAME 变化结算上一个文件：空文件不会触发任何记录，因此不会把上一个
-        // 进程的数值错记到它头上（旧写法用 FNR==1，遇空文件会错位）。
-        // 分批 48 个控制命令行长度；优先 smaps_rollup，缺失回退 smaps。
+        // ① 首选 smaps（PSS 口径，需要 Shizuku / root）。
         for (batch in missing.chunked(48)) {
-            val cmd = StringBuilder()
-            cmd.append("awk '")
-            cmd.append("FILENAME!=last{if(last!=\"\")printf \"%s %d %d %d %d\\n\",p,rss,pss,pc+pd,sc+sd;")
-            cmd.append("last=FILENAME;n=split(FILENAME,b,\"/\");p=b[n-1];rss=pss=pc=pd=sc=sd=0} ")
-            cmd.append("/^Rss:/{rss+=\$2} /^Pss:/{pss+=\$2} ")
-            cmd.append("/^Private_Clean:/{pc+=\$2} /^Private_Dirty:/{pd+=\$2} ")
-            cmd.append("/^Shared_Clean:/{sc+=\$2} /^Shared_Dirty:/{sd+=\$2} ")
-            cmd.append("END{if(last!=\"\")printf \"%s %d %d %d %d\\n\",p,rss,pss,pc+pd,sc+sd}' ")
-            // 只把可读的 smaps_rollup / smaps 路径交给 awk，避免读到权限拒绝的文件。
-            cmd.append("\$(for p in ${batch.joinToString(" ")}; do ")
-            cmd.append("f=/proc/\$p/smaps_rollup; [ -r \"\$f\" ] || f=/proc/\$p/smaps; [ -r \"\$f\" ] && printf \"%s \" \"\$f\"; done) 2>/dev/null")
-            val r = ShellExec.run(arrayOf("sh", "-c", cmd.toString()))
-            for (line in r.stdout.lines()) {
-                val parts = line.trim().split(Regex("\\s+"))
-                if (parts.size < 5) continue
-                val pid = parts[0].toIntOrNull() ?: continue
-                val rss = parts[1].toLongOrNull() ?: 0L
-                val pss = parts[2].toLongOrNull() ?: 0L
-                val priv = parts[3].toLongOrNull() ?: 0L
-                val shared = parts[4].toLongOrNull() ?: 0L
-                val bd = MemBreakdown(
-                    rssKb = rss,
-                    pssKb = pss,
-                    privateKb = priv,
-                    sharedKb = shared,
-                    // 全 0 说明只读到空映射（权限受限或进程已退出），按不可用处理，
-                    // 避免 UI 把「读不到」当成「占用 0」。
-                    valid = (rss > 0L || pss > 0L || priv + shared > 0L)
-                )
-                result[pid] = bd
-            }
+            result.putAll(readSmapsBatch(batch))
         }
+
+        // ② 次选 ActivityManager.getProcessMemoryInfo：由 system_server 读取再回传，
+        //    普通模式（无 Shizuku）往往也能拿到本应用可见进程的 PSS/Private。
+        val rest = missing.filter { result[it]?.usable != true }
+        if (rest.isNotEmpty()) result.putAll(readViaActivityManager(rest))
+
         // 合并进缓存：上次缓存的项 + 本次新读到的项，整体刷新时间戳。
         val merged = HashMap(breakdownCache)
         merged.putAll(result)
         breakdownCache = merged
         breakdownCacheAt = System.currentTimeMillis()
         return result
+    }
+
+    /**
+     * 一批 pid 的 smaps 汇总。
+     *
+     * 用 cat 逐进程输出并插入 `@@<pid>` 分隔行，再由一个 awk 流式汇总：
+     * 这是关键——awk 直接接文件参数时，只要批次里有一个文件打不开
+     * （init/kernel 线程、其他 uid 的进程在 SELinux 下必被拒），整个 awk
+     * 立即报错退出，整批进程全部拿不到数据，表现就是「独/享永远是横杠」。
+     * 改成 cat 后，单个进程失败只丢它自己，其余照常输出。
+     */
+    private fun readSmapsBatch(batch: List<Int>): Map<Int, MemBreakdown> {
+        val out = HashMap<Int, MemBreakdown>()
+        val cmd = StringBuilder()
+        cmd.append("(for p in ${batch.joinToString(" ")}; do echo \"@@\$p\"; ")
+        cmd.append("cat /proc/\$p/smaps_rollup 2>/dev/null || cat /proc/\$p/smaps 2>/dev/null; done) | awk '")
+        cmd.append("/^@@/{if(p!=\"\")printf \"%s %d %d %d %d\\n\",p,rss,pss,pc+pd,sc+sd;")
+        cmd.append("p=substr(\$0,3);rss=pss=pc=pd=sc=sd=0;next} ")
+        cmd.append("/^Rss:/{rss+=\$2} /^Pss:/{pss+=\$2} ")
+        cmd.append("/^Private_Clean:/{pc+=\$2} /^Private_Dirty:/{pd+=\$2} ")
+        cmd.append("/^Shared_Clean:/{sc+=\$2} /^Shared_Dirty:/{sd+=\$2} ")
+        cmd.append("END{if(p!=\"\")printf \"%s %d %d %d %d\\n\",p,rss,pss,pc+pd,sc+sd}'")
+        val r = ShellExec.run(arrayOf("sh", "-c", cmd.toString()))
+        for (line in r.stdout.lines()) {
+            val parts = line.trim().split(Regex("\\s+"))
+            if (parts.size < 5) continue
+            val pid = parts[0].toIntOrNull() ?: continue
+            val rss = parts[1].toLongOrNull() ?: 0L
+            val pss = parts[2].toLongOrNull() ?: 0L
+            val priv = parts[3].toLongOrNull() ?: 0L
+            val shared = parts[4].toLongOrNull() ?: 0L
+            // 全 0 说明只读到空映射（权限受限或进程已退出），按不可用处理，
+            // 避免 UI 把「读不到」当成「占用 0」。
+            if (rss <= 0L && pss <= 0L && priv + shared <= 0L) continue
+            out[pid] = MemBreakdown(
+                rssKb = rss,
+                pssKb = pss,
+                privateKb = priv,
+                sharedKb = shared,
+                valid = true,
+                pssBased = true
+            )
+        }
+        return out
+    }
+
+    /**
+     * 普通模式的官方兜底：ActivityManager.getProcessMemoryInfo。
+     * 数据在 system_server 侧读取，不经过本应用的 SELinux/proc 权限，
+     * 因此在没有 Shizuku 时经常仍能返回真实 PSS。
+     * 拿不到（系统对第三方隐藏）时返回全 0，这里直接跳过，交给 statm。
+     */
+    private fun readViaActivityManager(pids: List<Int>): Map<Int, MemBreakdown> {
+        val am = appActivityManager() ?: return emptyMap()
+        val out = HashMap<Int, MemBreakdown>()
+        for (chunk in pids.chunked(64)) {
+            val infos = try {
+                am.getProcessMemoryInfo(chunk.toIntArray())
+            } catch (_: Throwable) {
+                continue
+            }
+            if (infos == null) continue
+            for (i in chunk.indices) {
+                val mi = infos.getOrNull(i) ?: continue
+                val pss = mi.totalPss.toLong()
+                if (pss <= 0L) continue
+                val priv = mi.totalPrivateClean.toLong() + mi.totalPrivateDirty.toLong()
+                val shared = (pss - priv).coerceAtLeast(0L)
+                out[chunk[i]] = MemBreakdown(
+                    // 官方 API 不提供 RSS，留 0 让调用方保留 ps 的驻留值，不要伪造。
+                    rssKb = 0L,
+                    pssKb = pss,
+                    privateKb = priv,
+                    sharedKb = shared,
+                    valid = true,
+                    pssBased = true
+                )
+            }
+        }
+        return out
+    }
+
+    /** 通过反射拿全局 Application（ProcScanner 是 object，没有 Context 字段）。 */
+    private fun appActivityManager(): ActivityManager? = try {
+        val app = Class.forName("android.app.ActivityThread")
+            .getMethod("currentApplication")
+            .invoke(null) as? android.content.Context
+        app?.getSystemService(ActivityManager::class.java)
+    } catch (_: Throwable) {
+        null
     }
 
     /**

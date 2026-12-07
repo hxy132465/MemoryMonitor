@@ -393,7 +393,8 @@ class CleanableView(private val host: ProcessListActivity) : LinearLayout(host) 
         // 只统计细分真正可用的项：否则「总」把无法细分的进程也算进来、
         // 「独立/共享」却为 0，就会出现「总 ≠ 独立+共享」的错觉。
         val valid = sel.filter { it.breakdown.usable }
-        val total = valid.sumOf { it.breakdown.totalKb }   // PSS 分摊，跨进程加总不重复
+        val anyPss = valid.any { it.breakdown.pssBased }
+        val total = valid.sumOf { it.breakdown.totalKb }   // PSS 口径跨进程不重复；映射口径为 RSS
         val priv = valid.sumOf { it.breakdown.privateKb }  // 独占页：清理后可直接回收
         val shared = valid.sumOf { it.breakdown.sharedPssKb }
         val unknown = sel.size - valid.size
@@ -406,6 +407,7 @@ class CleanableView(private val host: ProcessListActivity) : LinearLayout(host) 
                 append("已选 ${sel.size} / ${items.size} 项 · 合计 ${MemoryReader.formatKb(total)}")
                 append(" · 独立 ${MemoryReader.formatKb(priv)}（可回收）")
                 append(" · 共享 ${MemoryReader.formatKb(shared)}")
+                if (!anyPss) append("（映射口径，跨进程相加会重复）")
                 if (unknown > 0) append(" · $unknown 项细分不可用")
             }
         }
