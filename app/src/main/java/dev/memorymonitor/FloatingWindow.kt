@@ -76,6 +76,8 @@ class FloatingWindow(
     private val treeAnimated = mutableSetOf<String>()
     private var treeGen = 0
     private var cleanPanelVisible = false
+    // 侧滑弹出的保活选项菜单：当前展开菜单的行 key（null 表示无）。侧滑同一行收起。
+    private var swipeMenuKey: String? = null
     private var scanning = false
     private var cleaning = false
     // 上次成功扫描候选的时刻：面板反复展开/收起、短时间重复点击时直接复用，
@@ -152,6 +154,7 @@ class FloatingWindow(
         treeAnimated.clear()
         treeGen++
         cleanPanelVisible = false
+        swipeMenuKey = null
         lastInfo = null
         lastPercent = -1
         lastSummary = ""
@@ -387,36 +390,136 @@ class FloatingWindow(
     }
 
     /**
-     * 清理列表长按保活：对指定包名开启/延长保活，时长取分应用配置。
+     * 清理列表保活动作：长按=按配置时长直接保活；侧滑菜单可选指定时长 / 不定时 / 延长 / 取消。
      * 与悬浮窗保活按钮、全部进程页共用 ForegroundKeepAlive。
+     *
+     * @param mode protect=新开/切换，extend=延长，cancel=取消当前保活
+     * @param minutes <=0 表示不定时（直到手动取消）
      */
-    private fun keepAliveBySwipe(pkg: String, label: String) {
+    private fun keepAliveAction(
+        pkg: String, label: String,
+        mode: KeepMode = KeepMode.PROTECT,
+        minutes: Int = ForegroundKeepAlive.minutesFor(context, pkg)
+    ) {
         if (!added) return
         if (!ShellExec.isAuthorized()) {
             Toast.makeText(context, "保活需要 Shizuku 授权", Toast.LENGTH_LONG).show()
             return
         }
-        if (pkg == context.packageName) {
+        if (mode != KeepMode.CANCEL && pkg == context.packageName) {
             Toast.makeText(context, "不能保护本应用自身", Toast.LENGTH_SHORT).show()
             return
         }
+        when (mode) {
+            KeepMode.CANCEL -> {
+                Thread {
+                    val r = ForegroundKeepAlive.cancel(context)
+                    handler.post {
+                        if (!added) return@post
+                        Toast.makeText(context, r.message, Toast.LENGTH_SHORT).show()
+                        renderRows()
+                    }
+                }.start()
+            }
+            KeepMode.EXTEND -> {
+                Thread {
+                    val r = ForegroundKeepAlive.extend(context, minutes)
+                    handler.post {
+                        if (!added) return@post
+                        Toast.makeText(context, r.message, Toast.LENGTH_SHORT).show()
+                        renderRows()
+                    }
+                }.start()
+            }
+            KeepMode.PROTECT -> {
+                Toast.makeText(context, "正在保活 $label…", Toast.LENGTH_SHORT).show()
+                Thread {
+                    val r = ForegroundKeepAlive.protect(context, pkg, label, minutes)
+                    handler.post {
+                        if (!added) return@post
+                        Toast.makeText(context, r.message, Toast.LENGTH_LONG).show()
+                        renderRows()
+                    }
+                }.start()
+            }
+        }
+    }
+
+    private enum class KeepMode { PROTECT, EXTEND, CANCEL }
+
+    /** 长按：若已是当前保活目标则延长，否则按配置时长直接保活。 */
+    private fun keepAliveBySwipe(pkg: String, label: String) {
         val cur = ForegroundKeepAlive.active(context)
         if (cur != null && cur.pkg == pkg) {
-            Thread {
-                val r = ForegroundKeepAlive.extend(context, Prefs(context.applicationContext).keepAliveMinutesFor(pkg))
-                handler.post { Toast.makeText(context, r.message, Toast.LENGTH_SHORT).show() }
-            }.start()
-            return
+            keepAliveAction(pkg, label, KeepMode.EXTEND,
+                Prefs(context.applicationContext).keepAliveMinutesFor(pkg))
+        } else {
+            keepAliveAction(pkg, label, KeepMode.PROTECT)
         }
-        Toast.makeText(context, "正在保活 $label…", Toast.LENGTH_SHORT).show()
-        Thread {
-            val r = ForegroundKeepAlive.protect(context, pkg, label, ForegroundKeepAlive.minutesFor(context, pkg))
-            handler.post {
-                if (!added) return@post
-                Toast.makeText(context, r.message, Toast.LENGTH_LONG).show()
-                renderRows()
+    }
+
+    /** 侧滑弹出该行的保活选项菜单；重复侧滑同一行则收起。 */
+    private fun showKeepMenu(k: String) {
+        swipeMenuKey = if (swipeMenuKey == k) null else k
+        renderRows()
+        root?.post { applyPosition() }
+    }
+
+    /** 侧滑菜单项：按应用状态给出 保活/延长/不定时/取消，点击后立即执行并收起菜单。 */
+    private fun buildKeepMenu(k: String, p: ProcScanner.Proc): View {
+        val wrap = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(Color.parseColor("#2C3E50"))
+            setPadding(dp(8), dp(4), dp(8), dp(6))
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val pkg = p.packageName ?: ""
+        val label = p.label
+        val cfgMin = Prefs(context.applicationContext).keepAliveMinutesFor(pkg)
+        val cur = ForegroundKeepAlive.active(context)
+        val isThis = cur != null && cur.pkg == pkg
+
+        fun item(text: String, color: String, click: () -> Unit) {
+            val b = miniButton(text).apply {
+                setTextColor(Color.parseColor(color))
+                setPadding(dp(6), dp(8), dp(6), dp(8))
+                setOnClickListener {
+                    swipeMenuKey = null
+                    click()
+                }
             }
-        }.start()
+            Anim.bindPress(b)
+            wrap.addView(b, LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+            ).apply { rightMargin = dp(3) })
+        }
+
+        if (isThis) {
+            // 已是保活目标：延长 / 不定时 / 取消
+            item("＋${cfgMin}分", "#B9F6CA") {
+                keepAliveAction(pkg, label, KeepMode.EXTEND, cfgMin)
+            }
+            item("不定时", "#80DEEA") {
+                keepAliveAction(pkg, label, KeepMode.EXTEND, 0)
+            }
+            item("取消保活", "#FFCDD2") {
+                keepAliveAction(pkg, label, KeepMode.CANCEL)
+            }
+        } else {
+            // 未保活：按配置时长 / 不定时（取消项仅在其他应用保活中时提供）
+            item("保活 ${cfgMin}分", "#B9F6CA") {
+                keepAliveAction(pkg, label, KeepMode.PROTECT, cfgMin)
+            }
+            item("不定时", "#80DEEA") {
+                keepAliveAction(pkg, label, KeepMode.PROTECT, 0)
+            }
+            if (cur != null) {
+                item("取消${cur.label}", "#FFCDD2") {
+                    keepAliveAction(cur.pkg, cur.label, KeepMode.CANCEL)
+                }
+            }
+        }
+        return wrap
     }
 
     private fun appLabel(pkg: String): String = try {
@@ -806,7 +909,8 @@ class FloatingWindow(
         val swipe: SwipeKeepAlive = SwipeKeepAlive(root) {
             keepPkg?.let { SwipeKeepAlive.KeepTarget(it, keepLabel) }
         }.also { sk ->
-            sk.onFired = { t -> keepAliveBySwipe(t.pkg, t.label) }
+            sk.onFired = { t -> keepAliveBySwipe(t.pkg, t.label) }   // 长按：直接保活
+            sk.onSwipe = { t -> showKeepMenu(t.pkg) }                 // 侧滑：弹出选项菜单
             // 按压反馈已由 SwipeKeepAlive 在 ACTION_DOWN/UP 内部处理
         }
         val check = CheckBox(ctx).apply {
@@ -901,7 +1005,15 @@ class FloatingWindow(
             h.expand.setOnClickListener { toggleExpand(k) }
             box.addView(h.root, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(2) })
+            ).apply { bottomMargin = if (swipeMenuKey == k) 0 else dp(2) })
+            // 侧滑该行 → 在行下方展开保活选项菜单（时长/延长/取消）；再滑收起。
+            if (swipeMenuKey == k) {
+                val menu = buildKeepMenu(k, p)
+                box.addView(menu, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(2) })
+                Anim.fadeIn(menu)
+            }
             if (isExpanded) box.addView(buildTreeView(k, p))
         }
         if (cleanItems.size > MAX_CLEAN_ROWS) {

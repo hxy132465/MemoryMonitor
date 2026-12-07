@@ -17,17 +17,20 @@ import android.view.animation.LinearInterpolator
 import kotlin.math.abs
 
 /**
- * 长按保活手势 + 「光线顺时针围住选项」动效。
+ * 列表项手势：长按绕圈直接保活 + 横向侧滑弹出选项菜单。
  *
- * 交互：手指按住列表项不放 → 一道光线从顶部开始顺时针沿该项边框行进，
- * 光线走满一圈首尾相连（约 1.1 秒）即触发保活；中途松手或明显滑动则取消。
- * 与「全部进程」页的长按保活一致，但多了绕圈进度反馈，操作更明确。
+ * 交互：
+ * - 长按：手指按住不放 → 光线从顶部顺时针沿边框行进，走满一圈（约 1.1 秒）
+ *   即触发保活（[onFired]）；中途松手或纵向滚动则取消。
+ * - 侧滑：手指横向滑动（横向位移占主导且超过阈值）→ 取消绕圈，触发 [onSwipe]，
+ *   由调用方弹出保活选项菜单（保活时长 / 延长 / 取消保活），点选项后才执行。
  *
  * 事件分发要点：
  * - ACTION_DOWN 返回 true 吞掉，确保收到后续 MOVE，并立即开始绕圈 + 按压反馈。
  * - DOWN 落在「可点击子 View」（复选框 / 展开箭头）上返回 false，交还它们，点击照常。
- * - MOVE 手指明显移动 = 用户想滚动列表，取消长按并交还父 ListView，滚动不受影响。
- * - 按住不动时 ListView 不会拦截，光线可走满一圈触发保活。
+ * - MOVE 纵向为主 = 用户想滚动列表，取消长按并交还父容器；横向为主 = 侧滑，
+ *   消费事件避免误滚动，触发侧滑回调。
+ * - 按住不动时父容器不会拦截，光线可走满一圈触发保活。
  *
  * 低开销：单个 ValueAnimator 驱动，动画播完即结束；bind() 复用时复位，无残留。
  */
@@ -43,14 +46,19 @@ class SwipeKeepAlive(
     private var downY = 0f
     private var armed = false          // 已按下、正在绕圈
     private var consumed = false       // 本轮已触发保活，松手前吞掉事件避免误点
+    private var swiped = false         // 本轮已判定为侧滑，松手前吞掉事件避免误触勾选
     private var enabled = true         // 该项是否可保活（有包名且非本应用）
 
-    /** 手指移动超过该像素视为滚动列表，取消长按。 */
+    /** 手指纵向移动超过该像素视为滚动列表，取消长按。 */
     private val moveSlop = (view.resources.displayMetrics.density * 12).toInt()
+    /** 横向移动超过该像素、且明显大于纵向位移，视为侧滑弹出选项菜单。 */
+    private val swipeSlop = (view.resources.displayMetrics.density * 22).toInt()
 
-    /** 动画完成后通知外部执行保活（在 UI 线程）。 */
+    /** 绕圈走满（长按）后通知外部直接保活（在 UI 线程）。 */
     var onFired: ((KeepTarget) -> Unit)? = null
-    /** 普通点击（未触发长按）时的回调，供调用方做按压反馈 / 勾选切换等。 */
+    /** 横向侧滑后通知外部弹出保活选项菜单（在 UI 线程），由用户点选项再执行。 */
+    var onSwipe: ((KeepTarget) -> Unit)? = null
+    /** 普通点击（未触发长按/侧滑）时的回调，供调用方做按压反馈 / 勾选切换等。 */
     var onPress: (() -> Unit)? = null
 
     init {
@@ -63,6 +71,12 @@ class SwipeKeepAlive(
         enabled = canKeepAlive
         cancel()
         consumed = false
+        swiped = false
+        // 关键：列表复用时必须复位 scale，否则 keepAliveBurst 的弹跳动画中途被打断后
+        // scaleX/scaleY 会停在非 1 的值，把 TextView 的字纵向压扁（"清理按钮压字"根因）。
+        view.scaleX = 1f
+        view.scaleY = 1f
+        view.alpha = 1f
         ring.progress = 0f
         view.invalidateDrawable(ring)
     }
@@ -85,10 +99,10 @@ class SwipeKeepAlive(
                 downY = event.y
                 armed = false
                 consumed = false
-                // 按在复选框/展开箭头上：交还给它们，点击照常，不做长按保活。
+                swiped = false
+                // 按在复选框/展开箭头上：交还给它们，点击照常，不做长按/侧滑。
                 if (overClickableChild(event.x, event.y)) return false
-                // 长按开始：立即按下反馈 + 绕圈。吞掉 DOWN 才能收到 MOVE，
-                // 但按住不动时 ListView 不会拦截，光线可走满一圈。
+                // 按下：立即反馈 + 开始绕圈。吞掉 DOWN 才能收到 MOVE 判定方向。
                 Anim.pressDown(view)
                 armed = true
                 startRing()
@@ -96,10 +110,20 @@ class SwipeKeepAlive(
             }
             MotionEvent.ACTION_MOVE -> {
                 if (armed) {
-                    val dx = abs(event.x - downX)
-                    val dy = abs(event.y - downY)
-                    if (dx > moveSlop || dy > moveSlop) {
-                        // 手指明显移动 = 想滚动列表，取消长按并交还父 ListView。
+                    val dx = event.x - downX
+                    val dy = event.y - downY
+                    val adx = abs(dx)
+                    val ady = abs(dy)
+                    if (adx > swipeSlop && adx > ady * 1.4f) {
+                        // 横向为主 = 侧滑：取消绕圈，弹出选项菜单，吞掉后续事件避免误触勾选。
+                        cancel()
+                        swiped = true
+                        val t = target()
+                        if (t != null) onSwipe?.invoke(t)
+                        return true
+                    }
+                    if (ady > moveSlop) {
+                        // 纵向为主 = 想滚动列表，取消长按并交还父容器，滚动不受影响。
                         cancel()
                         v.parent?.requestDisallowInterceptTouchEvent(false)
                         return false
@@ -108,7 +132,12 @@ class SwipeKeepAlive(
                 return armed
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                Anim.pressUp(view)   // 松手弹回（无论是否触发保活）
+                Anim.pressUp(view)   // 松手弹回（无论是否触发）
+                if (swiped) {
+                    // 侧滑已弹出菜单：吞掉 UP，避免触发 onClick 的勾选切换。
+                    swiped = false
+                    return true
+                }
                 if (armed || consumed) {
                     // 未走满一圈就松手 = 放弃；走满的已在动画结束回调里触发。
                     cancel()

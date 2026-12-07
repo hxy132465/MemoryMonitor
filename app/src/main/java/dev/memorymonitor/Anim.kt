@@ -4,6 +4,7 @@ import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.content.Context
+import android.graphics.Color
 import android.provider.Settings
 import android.view.MotionEvent
 import android.view.View
@@ -132,30 +133,34 @@ object Anim {
     }
 
     /**
-     * 保活成功反馈：背景由普通色渐变到保活色，同时整行轻微弹跳一下。
+     * 保活成功反馈：背景色先「过冲」到偏亮的目标色，再回落到保活色。
+     *
+     * 关键：绝不对整行做 scaleX/scaleY 缩放——行内含 TextView，缩放会把字纵向
+     * 压扁；且在 RecyclerView/ListView 复用时若动画中途被打断，scale 会停在非 1
+     * 的值，字持续变形（"清理按钮压字"根因）。改用纯颜色过冲，同样有成功闪烁感，
+     * 但完全不碰几何属性，字形永远不变。
      * 只在保活状态「翻转」时调用一次，播完即止；滚动复用时直接设色不播放。
      */
     fun keepAliveBurst(view: View?, fromColor: Int, toColor: Int) {
         val v = view ?: return
+        // 目标色向白色混合 32%，作为短暂过冲的"高亮"色。
+        val peak = Color.rgb(
+            (Color.red(toColor) * 0.68f + 255 * 0.32f).toInt(),
+            (Color.green(toColor) * 0.68f + 255 * 0.32f).toInt(),
+            (Color.blue(toColor) * 0.68f + 255 * 0.32f).toInt()
+        )
         if (!enabled(v.context)) {
             v.setBackgroundColor(toColor)
             return
         }
-        ValueAnimator.ofObject(
-            android.animation.ArgbEvaluator(), fromColor, toColor
-        ).apply {
-            duration = DUR
+        ValueAnimator.ofObject(android.animation.ArgbEvaluator(), fromColor, peak, toColor).apply {
+            duration = DUR + DUR_FAST
             addUpdateListener { v.setBackgroundColor(it.animatedValue as Int) }
             start()
         }
-        v.animate()
-            .scaleX(1.035f).scaleY(1.035f)
-            .setDuration(DUR_FAST)
-            .setInterpolator(DecelerateInterpolator())
-            .withEndAction {
-                v.animate().scaleX(1f).scaleY(1f).setDuration(DUR_FAST).start()
-            }
-            .start()
+        // 兜底复位：确保任何情况下都不残留几何形变。
+        v.scaleX = 1f
+        v.scaleY = 1f
     }
 
     /**
