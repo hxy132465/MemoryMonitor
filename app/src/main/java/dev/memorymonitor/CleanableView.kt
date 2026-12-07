@@ -109,7 +109,17 @@ class CleanableView(private val host: ProcessListActivity) : LinearLayout(host) 
         val keptPkg = ForegroundKeepAlive.active(host)?.pkg
         val isKept = keptPkg != null && keptPkg == p.packageName
         h.name.text = if (isKept) "🛡 ${p.label}" else p.label
-        h.root.setBackgroundColor(Color.parseColor(if (isKept) "#E8F5E9" else "#FFFFFF"))
+        // 保活状态翻转时播放一次成功动效（渐变 + 弹跳）；滚动复用直接设色，不残留动画。
+        val keptColor = Color.parseColor("#E8F5E9")
+        val normalColor = Color.WHITE
+        if (h.lastKept == null || h.lastKept == isKept) {
+            h.root.setBackgroundColor(if (isKept) keptColor else normalColor)
+        } else if (isKept) {
+            Anim.keepAliveBurst(h.root, normalColor, keptColor)
+        } else {
+            Anim.colorTransition(h.root, keptColor, normalColor)
+        }
+        h.lastKept = isKept
         h.sub.text = p.identifier
         // 口径：总 = PSS 分摊；独立 = Private（清理可回收）；共享 = PSS−Private。
         // 三者恒满足 独立 + 共享 = 总，且跨进程相加不重复。
@@ -527,6 +537,7 @@ class CleanableView(private val host: ProcessListActivity) : LinearLayout(host) 
         var keepPkg: String? = null
         var keepLabel: String = ""
         var swipe: SwipeKeepAlive? = null
+        var lastKept: Boolean? = null   // 保活状态翻转检测，用于一次性动效
 
         val root = LinearLayout(ctx).apply {
             orientation = HORIZONTAL
@@ -594,6 +605,7 @@ class CleanableView(private val host: ProcessListActivity) : LinearLayout(host) 
                 if (pkg != null) SwipeKeepAlive.KeepTarget(pkg, keepLabel) else null
             }.also { sk ->
                 sk.onFired = { t -> onKeepAlive(t.pkg, t.label) }
+                sk.onPress = { Anim.press(root) }
             }
         }
     }

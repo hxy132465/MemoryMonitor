@@ -47,7 +47,7 @@ class AllProcessView(private val host: ProcessListActivity) : LinearLayout(host)
     private var processes = listOf<ProcScanner.Proc>()
     private var shown = listOf<ProcScanner.Proc>()   // current filtered/sorted view
     private var maxRssKb = 1L                        // for memory bar scaling
-    private var sortMode = 0          // 0 memory, 1 cpu, 2 name
+    private var sortMode = 0          // 0 扫描顺序(默认), 1 memory, 2 cpu, 3 name
     private var filterMode = 0        // 0 all, 1 user apps, 2 system
     private var query = ""
     private var refreshing = false
@@ -60,7 +60,7 @@ class AllProcessView(private val host: ProcessListActivity) : LinearLayout(host)
     private var keepAlivePkg: String? = null
     private var loadedOnce = false
 
-    private val sortLabels = arrayOf("按内存排序", "按 CPU 排序", "按名称排序")
+    private val sortLabels = arrayOf("按扫描顺序", "按内存排序", "按 CPU 排序", "按名称排序")
     private val filterLabels = arrayOf("全部进程", "用户应用", "系统进程", "大内存 >50MB")
 
     private val listAdapter = object : BaseAdapter() {
@@ -103,18 +103,20 @@ class AllProcessView(private val host: ProcessListActivity) : LinearLayout(host)
             val normalColor = Color.WHITE
             if (h.lastKept == null || h.lastKept == isKept) {
                 h.root.setBackgroundColor(if (isKept) keptColor else normalColor)
+            } else if (isKept) {
+                Anim.keepAliveBurst(h.root, normalColor, keptColor)
             } else {
-                Anim.colorTransition(
-                    h.root,
-                    if (h.lastKept == true) keptColor else normalColor,
-                    if (isKept) keptColor else normalColor
-                )
+                Anim.colorTransition(h.root, keptColor, normalColor)
             }
             h.lastKept = isKept
             h.name.text = if (isKept) "🛡 ${p.label}" else p.label
-            h.root.setOnClickListener { showDetail(p) }
-            // 长按列表项：直接对该应用临时保活（默认 30 分钟），保活后变色。
+            h.root.setOnClickListener {
+                Anim.press(h.root)
+                showDetail(p)
+            }
+            // 长按列表项：直接对该应用临时保活，保活后变色 + 成功动效。
             h.root.setOnLongClickListener {
+                Anim.press(h.root)
                 keepAlive(p, fromLongPress = true)
                 true
             }
@@ -304,11 +306,33 @@ class AllProcessView(private val host: ProcessListActivity) : LinearLayout(host)
                     return@Thread
                 }
                 val fg = ProcScanner.foregroundPackage()
-                val scanned = ProcScanner.scan(host.packageManager, am)
+                // 边扫边显示：先清空，扫描线程每解析出一批就 post 到 UI 追加呈现。
+                // 默认排序即「扫描顺序」，故追加进来就是先扫到的排前面，列表不跳动。
+                handler.post {
+                    if (host.isFinishing || host.isDestroyed) return@post
+                    processes = emptyList()
+                    renderList()
+                }
+                val batch = ArrayList<ProcScanner.Proc>()
+                fun flushBatch() {
+                    if (batch.isEmpty()) return
+                    val chunk = ArrayList(batch)
+                    batch.clear()
+                    handler.post {
+                        if (host.isFinishing || host.isDestroyed) return@post
+                        processes = processes + chunk
+                        renderList()
+                    }
+                }
+                val scanned = ProcScanner.scan(host.packageManager, am) { proc ->
+                    batch.add(proc)
+                    if (batch.size >= 6) flushBatch()   // 每 6 个刷一次，兼顾渐进感与开销
+                }
+                flushBatch()   // 不足一批的余量
                 handler.post {
                     if (host.isFinishing || host.isDestroyed) return@post
                     foregroundPkg = fg
-                    processes = scanned
+                    processes = scanned   // 以完整结果对齐，避免增量批次与整表不一致
                     scanDone = true
                     renderList()
                 }
@@ -359,8 +383,9 @@ class AllProcessView(private val host: ProcessListActivity) : LinearLayout(host)
             modeOk && textOk
         }
         return when (sortMode) {
-            0 -> filtered.sortedByDescending { it.totalKb }
-            1 -> filtered.sortedByDescending { it.cpu }
+            0 -> filtered   // 按扫描顺序：先扫到的排前面，边扫边显示时列表稳定不跳动
+            1 -> filtered.sortedByDescending { it.totalKb }
+            2 -> filtered.sortedByDescending { it.cpu }
             else -> filtered.sortedBy { it.label.lowercase() }
         }
     }

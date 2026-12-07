@@ -816,14 +816,22 @@ class FloatingWindow(
         }
         var keepPkg: String? = null
         var keepLabel: String = ""
+        var lastKept: Boolean? = null   // 保活状态翻转检测，用于一次性动效
         val swipe: SwipeKeepAlive = SwipeKeepAlive(root) {
             keepPkg?.let { SwipeKeepAlive.KeepTarget(it, keepLabel) }
         }.also { sk ->
             sk.onFired = { t -> keepAliveBySwipe(t.pkg, t.label) }
+            // 普通点击（非侧滑）播放按压反馈，随后由 root 的点击处理勾选。
+            sk.onPress = { Anim.press(root) }
         }
         val check = CheckBox(ctx).apply {
             isClickable = false
             isFocusable = false
+            // 部分 ROM 的 CheckBox 默认 minWidth≈48dp，会挤压中间文字把字压扁；
+            // 归零后由下面的固定 LayoutParams 精确控制宽度。
+            minWidth = 0
+            minHeight = 0
+            setPadding(0, 0, 0, 0)
         }
         val name = TextView(ctx).apply {
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
@@ -842,6 +850,9 @@ class FloatingWindow(
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 9f)
             setTextColor(Color.parseColor("#81C784"))
             gravity = Gravity.END
+            // 固定两行，禁止数值过长时自动折行把整行撑高（会导致 CheckBox 被拉伸压字）。
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
         }
         /** 下拉展开箭头：▸ 收起 / ▾ 展开，点击显示该应用的进程与线程。 */
         val expand = TextView(ctx).apply {
@@ -854,7 +865,7 @@ class FloatingWindow(
         }
 
         init {
-            root.addView(check, LinearLayout.LayoutParams(dp(30), LinearLayout.LayoutParams.WRAP_CONTENT))
+            root.addView(check, LinearLayout.LayoutParams(dp(26), dp(26)))
             val mid = LinearLayout(ctx).apply {
                 orientation = LinearLayout.VERTICAL
                 addView(name)
@@ -879,7 +890,17 @@ class FloatingWindow(
             val keptPkg = ForegroundKeepAlive.active(context)?.pkg
             val isKept = keptPkg != null && keptPkg == p.packageName
             h.name.text = if (isKept) "🛡 ${p.label}" else p.label
-            h.root.setBackgroundColor(Color.parseColor(if (isKept) "#2E4A32" else "#383838"))
+            // 保活状态翻转时播放一次成功动效；滚动复用直接设色。
+            val keptColor = Color.parseColor("#2E4A32")
+            val normalColor = Color.parseColor("#383838")
+            if (h.lastKept == null || h.lastKept == isKept) {
+                h.root.setBackgroundColor(if (isKept) keptColor else normalColor)
+            } else if (isKept) {
+                Anim.keepAliveBurst(h.root, normalColor, keptColor)
+            } else {
+                Anim.colorTransition(h.root, keptColor, normalColor)
+            }
+            h.lastKept = isKept
             h.check.isChecked = selection[k] != false
             h.sub.text = p.identifier
             // 总=PSS 分摊，共享=PSS−独立，保证 独+享=总 且跨进程可加。

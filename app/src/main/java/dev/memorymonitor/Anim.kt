@@ -101,6 +101,33 @@ object Anim {
     }
 
     /**
+     * 保活成功反馈：背景由普通色渐变到保活色，同时整行轻微弹跳一下。
+     * 只在保活状态「翻转」时调用一次，播完即止；滚动复用时直接设色不播放。
+     */
+    fun keepAliveBurst(view: View?, fromColor: Int, toColor: Int) {
+        val v = view ?: return
+        if (!enabled(v.context)) {
+            v.setBackgroundColor(toColor)
+            return
+        }
+        ValueAnimator.ofObject(
+            android.animation.ArgbEvaluator(), fromColor, toColor
+        ).apply {
+            duration = DUR
+            addUpdateListener { v.setBackgroundColor(it.animatedValue as Int) }
+            start()
+        }
+        v.animate()
+            .scaleX(1.035f).scaleY(1.035f)
+            .setDuration(DUR_FAST)
+            .setInterpolator(DecelerateInterpolator())
+            .withEndAction {
+                v.animate().scaleX(1f).scaleY(1f).setDuration(DUR_FAST).start()
+            }
+            .start()
+    }
+
+    /**
      * 百分比数字从 0 滚动到目标值——仅首屏调用一次，播完不再触发。
      * 不介入 onResume 后每秒的仪表盘刷新。
      */

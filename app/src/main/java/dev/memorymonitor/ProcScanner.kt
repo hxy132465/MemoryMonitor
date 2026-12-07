@@ -208,7 +208,11 @@ object ProcScanner {
         resetCache()
     }
 
-    fun scan(pm: PackageManager, am: ActivityManager): List<Proc> {
+    /**
+     * @param onEach 每解析出一个进程就回调一次（在调用方线程执行，UI 端需自行 post 回主线程）。
+     *               用于「边扫边显示」：先扫到的先呈现，不必等整表解析完。可选，默认 null。
+     */
+    fun scan(pm: PackageManager, am: ActivityManager, onEach: ((Proc) -> Unit)? = null): List<Proc> {
         lastAm = am
         val now = System.currentTimeMillis()
         val jiffies = readJiffies()
@@ -249,21 +253,22 @@ object ProcScanner {
                 if (d > 0) ((d.toDouble() / HZ) / elapsedSec * 100.0).toFloat().coerceAtMost(100f) else 0f
             } else 0f
 
-            out.add(
-                Proc(
-                    pid = raw.pid,
-                    uid = uid,
-                    comm = procName,
-                    processName = if (isKernel) "" else procName,
-                    packageName = pkg,
-                    label = label,
-                    icon = if (pkg != null) iconFor(pm, pkg) else genericIcon(pm),
-                    rssKb = raw.rssKb,
-                    cpu = cpu,
-                    isSystem = isSystem,
-                    oomAdj = oomAdjMap[raw.pid] ?: -1
-                )
+            val proc = Proc(
+                pid = raw.pid,
+                uid = uid,
+                comm = procName,
+                processName = if (isKernel) "" else procName,
+                packageName = pkg,
+                label = label,
+                icon = if (pkg != null) iconFor(pm, pkg) else genericIcon(pm),
+                rssKb = raw.rssKb,
+                cpu = cpu,
+                isSystem = isSystem,
+                oomAdj = oomAdjMap[raw.pid] ?: -1
             )
+            out.add(proc)
+            // 每解析出一个就回调，供 UI「边扫边显示」。回调在扫描线程执行。
+            onEach?.invoke(proc)
         }
 
         prevJiffies = jiffies
