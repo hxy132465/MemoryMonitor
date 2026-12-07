@@ -5,6 +5,7 @@ import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.content.Context
 import android.provider.Settings
+import android.view.MotionEvent
 import android.view.View
 import android.view.animation.DecelerateInterpolator
 import android.widget.TextView
@@ -63,7 +64,37 @@ object Anim {
             .start()
     }
 
-    /** 按压反馈：短暂缩小再弹回，播完即止。 */
+    /**
+     * 给按钮绑定「按下即反馈」的按压动效：ACTION_DOWN 立即缩小，
+     * ACTION_UP/CANCEL 松手弹回。返回 false，不吞事件，点击/长按照常触发。
+     * 这样视觉反馈与手指同步，而不是等到 onClick（松手）才播放。
+     */
+    fun bindPress(view: View?) {
+        val v = view ?: return
+        v.setOnTouchListener { _, e ->
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> pressDown(v)
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> pressUp(v)
+            }
+            false // 不拦截，保证 OnClick / OnLongClick 正常
+        }
+    }
+
+    /** 按下：立即缩小（无延迟）。 */
+    fun pressDown(view: View) {
+        if (!enabled(view.context)) return
+        view.animate().scaleX(0.93f).scaleY(0.93f)
+            .setDuration(DUR_FAST).setInterpolator(DecelerateInterpolator()).start()
+    }
+
+    /** 松手：弹回原尺寸。 */
+    fun pressUp(view: View) {
+        if (!enabled(view.context)) return
+        view.animate().scaleX(1f).scaleY(1f)
+            .setDuration(DUR_FAST).setInterpolator(DecelerateInterpolator()).start()
+    }
+
+    /** 兼容旧调用：一次性「缩小再弹回」（松手后才播的场景仍可用）。 */
     fun press(view: View?) {
         val v = view ?: return
         if (!enabled(v.context)) return

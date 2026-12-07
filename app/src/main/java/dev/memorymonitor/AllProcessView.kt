@@ -79,6 +79,7 @@ class AllProcessView(private val host: ProcessListActivity) : LinearLayout(host)
                 h = Holder(host)
                 row = h.root
                 row.tag = h
+                Anim.bindPress(row)   // 按下即反馈（一次绑定，复用不重复）
             }
             h.icon.setImageDrawable(p.icon)
             h.name.text = p.label
@@ -110,13 +111,9 @@ class AllProcessView(private val host: ProcessListActivity) : LinearLayout(host)
             }
             h.lastKept = isKept
             h.name.text = if (isKept) "🛡 ${p.label}" else p.label
-            h.root.setOnClickListener {
-                Anim.press(h.root)
-                showDetail(p)
-            }
+            h.root.setOnClickListener { showDetail(p) }
             // 长按列表项：直接对该应用临时保活，保活后变色 + 成功动效。
             h.root.setOnLongClickListener {
-                Anim.press(h.root)
                 keepAlive(p, fromLongPress = true)
                 true
             }
@@ -306,44 +303,45 @@ class AllProcessView(private val host: ProcessListActivity) : LinearLayout(host)
                     return@Thread
                 }
                 val fg = ProcScanner.foregroundPackage()
-                // 边扫边显示：先清空，扫描线程每解析出一批就 post 到 UI 追加呈现。
-                // 默认排序即「扫描顺序」，故追加进来就是先扫到的排前面，列表不跳动。
+                // 边扫边显示：先清空，扫描回调收集批次；渲染时按「递增延迟」逐批追加。
+                // 关键：不能全部用 handler.post —— 扫描很快时所有 post 会挤在同一帧里，
+                // 主线程只绘制最后一帧，肉眼看不到渐进。给每批递增 40ms 延迟，强制
+                // 每批跨越多帧，才能看到列表逐批增长。默认排序即「扫描顺序」，不跳动。
                 handler.post {
                     if (host.isFinishing || host.isDestroyed) return@post
                     processes = emptyList()
                     renderList()
                 }
                 val batch = ArrayList<ProcScanner.Proc>()
+                val batchSeq = java.util.concurrent.atomic.AtomicInteger()
+                val stepMs = 40L
                 fun flushBatch() {
                     if (batch.isEmpty()) return
                     val chunk = ArrayList(batch)
                     batch.clear()
-                    handler.post {
-                        if (host.isFinishing || host.isDestroyed) return@post
+                    val delay = batchSeq.getAndIncrement() * stepMs
+                    handler.postDelayed({
+                        if (host.isFinishing || host.isDestroyed) return@postDelayed
                         processes = processes + chunk
                         renderList()
-                    }
+                    }, delay)
                 }
                 val scanned = ProcScanner.scan(host.packageManager, am) { proc ->
                     batch.add(proc)
-                    if (batch.size >= 6) flushBatch()   // 每 6 个刷一次，兼顾渐进感与开销
+                    if (batch.size >= 8) flushBatch()   // 每 8 个一批
                 }
                 flushBatch()   // 不足一批的余量
-                handler.post {
-                    if (host.isFinishing || host.isDestroyed) return@post
-                    foregroundPkg = fg
-                    processes = scanned   // 以完整结果对齐，避免增量批次与整表不一致
-                    scanDone = true
-                    renderList()
-                }
                 val enriched = ProcScanner.withBreakdowns(scanned)
                 ProcScanner.publishSnapshot(enriched)
-                handler.post {
-                    if (host.isFinishing || host.isDestroyed) return@post
+                // 明细结果延后到所有增量批次渲染完之后再替换：只更新数字，顺序不变。
+                val settleDelay = batchSeq.get() * stepMs + 60L
+                handler.postDelayed({
+                    if (host.isFinishing || host.isDestroyed) return@postDelayed
+                    foregroundPkg = fg
                     processes = enriched
                     scanDone = true
                     renderList()
-                }
+                }, settleDelay)
             } catch (t: Throwable) {
                 handler.post {
                     if (host.isFinishing || host.isDestroyed) return@post

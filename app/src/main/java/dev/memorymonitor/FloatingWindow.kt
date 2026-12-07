@@ -387,7 +387,7 @@ class FloatingWindow(
     }
 
     /**
-     * 清理列表侧滑保活：对指定包名开启/延长保活，时长取分应用配置。
+     * 清理列表长按保活：对指定包名开启/延长保活，时长取分应用配置。
      * 与悬浮窗保活按钮、全部进程页共用 ForegroundKeepAlive。
      */
     private fun keepAliveBySwipe(pkg: String, label: String) {
@@ -506,11 +506,8 @@ class FloatingWindow(
                 setColor(Color.parseColor("#6A1B9A"))
                 cornerRadius = dp(4).toFloat()
             }
-            setOnClickListener {
-                Anim.press(this)
-                toggleCleanPanel()
-            }
-        }
+            setOnClickListener { toggleCleanPanel() }
+        }.also { Anim.bindPress(it) }
         detailBox?.addView(btnClean, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(6) })
@@ -526,17 +523,13 @@ class FloatingWindow(
                 setColor(Color.parseColor("#455A64"))
                 cornerRadius = dp(4).toFloat()
             }
-            setOnClickListener {
-                Anim.press(this)
-                onProtectClick()
-            }
+            setOnClickListener { onProtectClick() }
             // 长按 = 保活到手动取消，适合长时间下载/挂机，不需要反复续时。
             setOnLongClickListener {
-                Anim.press(this)
                 onProtectClick(indefinite = true)
                 true
             }
-        }
+        }.also { Anim.bindPress(it) }
         detailBox?.addView(btnProtect, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(6) })
@@ -596,19 +589,15 @@ class FloatingWindow(
         }
         btnSelectAll = miniButton("全选").apply {
             setOnClickListener {
-                Anim.press(this)
                 val all = cleanItems.isNotEmpty() && cleanItems.all { selection[key(it)] != false }
                 cleanItems.forEach { selection[key(it)] = !all }
                 renderRowStates()
                 updateCleanStats()
             }
-        }
+        }.also { Anim.bindPress(it) }
         btnRefreshClean = miniButton("刷新").apply {
-            setOnClickListener {
-                Anim.press(this)
-                scanClean(forceRefresh = true)
-            }
-        }
+            setOnClickListener { scanClean(forceRefresh = true) }
+        }.also { Anim.bindPress(it) }
         actions.addView(btnSelectAll, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(3) })
         actions.addView(btnRefreshClean, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(3) })
         panel.addView(actions, LinearLayout.LayoutParams(
@@ -636,11 +625,8 @@ class FloatingWindow(
                 setColor(Color.parseColor("#6A1B9A"))
                 cornerRadius = dp(4).toFloat()
             }
-            setOnClickListener {
-                Anim.press(this)
-                doClean()
-            }
-        }
+            setOnClickListener { doClean() }
+        }.also { Anim.bindPress(it) }
         panel.addView(btnDoClean, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(4) })
@@ -821,8 +807,7 @@ class FloatingWindow(
             keepPkg?.let { SwipeKeepAlive.KeepTarget(it, keepLabel) }
         }.also { sk ->
             sk.onFired = { t -> keepAliveBySwipe(t.pkg, t.label) }
-            // 普通点击（非侧滑）播放按压反馈，随后由 root 的点击处理勾选。
-            sk.onPress = { Anim.press(root) }
+            // 按压反馈已由 SwipeKeepAlive 在 ACTION_DOWN/UP 内部处理
         }
         val check = CheckBox(ctx).apply {
             isClickable = false

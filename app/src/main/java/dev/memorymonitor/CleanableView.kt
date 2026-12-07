@@ -94,7 +94,7 @@ class CleanableView(private val host: ProcessListActivity) : LinearLayout(host) 
             row.tag = h
         }
         val key = p.key()
-        // 侧滑保活：光线绕满一圈触发；仅对有包名且非本应用的目标启用。
+        // 长按保活：光线绕满一圈触发；仅对有包名且非本应用的目标启用。
         val canKeep = !p.packageName.isNullOrBlank() && p.packageName != host.packageName
         h.swipe?.bind(canKeep)
         h.keepPkg = p.packageName
@@ -493,7 +493,7 @@ class CleanableView(private val host: ProcessListActivity) : LinearLayout(host) 
     }
 
     /**
-     * 侧滑光线绕满一圈后触发：对指定应用保活（时长取分应用配置）。
+     * 长按光线绕满一圈后触发：对指定应用保活（时长取分应用配置）。
      * 与悬浮窗、全部进程页共用 ForegroundKeepAlive 逻辑。
      */
     private fun keepAliveBySwipe(pkg: String, label: String) {
@@ -507,7 +507,7 @@ class CleanableView(private val host: ProcessListActivity) : LinearLayout(host) 
         }
         val cur = ForegroundKeepAlive.active(host)
         if (cur != null && cur.pkg == pkg) {
-            // 已在保活：侧滑一次 = 延长配置时长
+            // 已在保活：长按一次 = 延长配置时长
             Thread {
                 val r = ForegroundKeepAlive.extend(host, prefs.keepAliveMinutesFor(pkg))
                 handler.post { Toast.makeText(host, r.message, Toast.LENGTH_SHORT).show() }
@@ -533,7 +533,7 @@ class CleanableView(private val host: ProcessListActivity) : LinearLayout(host) 
         val dp = ctx.resources.displayMetrics.density
         fun px(v: Int) = (v * dp).toInt()
 
-        // 当前行绑定的保活目标（随复用更新），以及侧滑手势组件。
+        // 当前行绑定的保活目标（随复用更新），以及长按手势组件。
         var keepPkg: String? = null
         var keepLabel: String = ""
         var swipe: SwipeKeepAlive? = null
@@ -605,7 +605,7 @@ class CleanableView(private val host: ProcessListActivity) : LinearLayout(host) 
                 if (pkg != null) SwipeKeepAlive.KeepTarget(pkg, keepLabel) else null
             }.also { sk ->
                 sk.onFired = { t -> onKeepAlive(t.pkg, t.label) }
-                sk.onPress = { Anim.press(root) }
+                // 按压反馈已由 SwipeKeepAlive 在 ACTION_DOWN/UP 内部处理
             }
         }
     }
