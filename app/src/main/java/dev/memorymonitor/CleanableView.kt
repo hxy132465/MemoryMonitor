@@ -89,11 +89,16 @@ class CleanableView(private val host: ProcessListActivity) : LinearLayout(host) 
             row = convertView
             h = row.tag as Row
         } else {
-            h = Row(host)
+            h = Row(host) { pkg, label -> keepAliveBySwipe(pkg, label) }
             row = h.root
             row.tag = h
         }
         val key = p.key()
+        // 侧滑保活：光线绕满一圈触发；仅对有包名且非本应用的目标启用。
+        val canKeep = !p.packageName.isNullOrBlank() && p.packageName != host.packageName
+        h.swipe?.bind(canKeep)
+        h.keepPkg = p.packageName
+        h.keepLabel = p.label
         // 先摘掉监听，避免复用时 isChecked 赋值触发误改
         h.check.setOnCheckedChangeListener(null)
         h.check.isChecked = selection[key] ?: true
@@ -101,7 +106,10 @@ class CleanableView(private val host: ProcessListActivity) : LinearLayout(host) 
             selection[key] = checked
             updateStats()
         }
-        h.name.text = p.label
+        val keptPkg = ForegroundKeepAlive.active(host)?.pkg
+        val isKept = keptPkg != null && keptPkg == p.packageName
+        h.name.text = if (isKept) "🛡 ${p.label}" else p.label
+        h.root.setBackgroundColor(Color.parseColor(if (isKept) "#E8F5E9" else "#FFFFFF"))
         h.sub.text = p.identifier
         // 口径：总 = PSS 分摊；独立 = Private（清理可回收）；共享 = PSS−Private。
         // 三者恒满足 独立 + 共享 = 总，且跨进程相加不重复。
@@ -474,10 +482,51 @@ class CleanableView(private val host: ProcessListActivity) : LinearLayout(host) 
         tvLast.visibility = VISIBLE
     }
 
+    /**
+     * 侧滑光线绕满一圈后触发：对指定应用保活（时长取分应用配置）。
+     * 与悬浮窗、全部进程页共用 ForegroundKeepAlive 逻辑。
+     */
+    private fun keepAliveBySwipe(pkg: String, label: String) {
+        if (!ShellExec.isAuthorized()) {
+            Toast.makeText(host, "保活需要 Shizuku 授权", Toast.LENGTH_LONG).show()
+            return
+        }
+        if (pkg == host.packageName) {
+            Toast.makeText(host, "不能保护本应用自身", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val cur = ForegroundKeepAlive.active(host)
+        if (cur != null && cur.pkg == pkg) {
+            // 已在保活：侧滑一次 = 延长配置时长
+            Thread {
+                val r = ForegroundKeepAlive.extend(host, prefs.keepAliveMinutesFor(pkg))
+                handler.post { Toast.makeText(host, r.message, Toast.LENGTH_SHORT).show() }
+            }.start()
+            return
+        }
+        Toast.makeText(host, "正在保活 $label…", Toast.LENGTH_SHORT).show()
+        Thread {
+            val r = ForegroundKeepAlive.protect(host, pkg, label, prefs.keepAliveMinutesFor(pkg))
+            handler.post {
+                if (host.isFinishing) return@post
+                Toast.makeText(host, r.message, Toast.LENGTH_LONG).show()
+                adapter.notifyDataSetChanged()
+            }
+        }.start()
+    }
+
     /** 行 View 复用容器。 */
-    private class Row(ctx: android.content.Context) {
+    private class Row(
+        ctx: android.content.Context,
+        onKeepAlive: (String, String) -> Unit
+    ) {
         val dp = ctx.resources.displayMetrics.density
         fun px(v: Int) = (v * dp).toInt()
+
+        // 当前行绑定的保活目标（随复用更新），以及侧滑手势组件。
+        var keepPkg: String? = null
+        var keepLabel: String = ""
+        var swipe: SwipeKeepAlive? = null
 
         val root = LinearLayout(ctx).apply {
             orientation = HORIZONTAL
@@ -540,6 +589,12 @@ class CleanableView(private val host: ProcessListActivity) : LinearLayout(host) 
             }
             root.addView(right, LinearLayout.LayoutParams(px(92), LinearLayout.LayoutParams.WRAP_CONTENT))
             root.addView(expand, LinearLayout.LayoutParams(px(24), LinearLayout.LayoutParams.WRAP_CONTENT))
+            swipe = SwipeKeepAlive(root) {
+                val pkg = keepPkg
+                if (pkg != null) SwipeKeepAlive.KeepTarget(pkg, keepLabel) else null
+            }.also { sk ->
+                sk.onFired = { t -> onKeepAlive(t.pkg, t.label) }
+            }
         }
     }
 }

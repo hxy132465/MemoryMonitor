@@ -152,6 +152,42 @@ class Prefs(context: Context) {
             .apply()
     }
 
+    // ---- 保活时长配置 ----
+
+    /** 全局默认保活时长（分钟）；未对某应用单独配置时用这个值。0 = 不定时。 */
+    var keepAliveMinutes: Int
+        get() = sp.getInt(KEY_KA_MINUTES, DEFAULT_KA_MINUTES)
+        set(value) = sp.edit().putInt(KEY_KA_MINUTES, value).apply()
+
+    /**
+     * 分应用时长：包名=分钟，多个用逗号分隔。0 表示不定时。
+     * 用字符串而非 JSON 是为了零依赖、极小开销（只有设置页读写）。
+     */
+    val keepAlivePerApp: Map<String, Int>
+        get() {
+            val raw = sp.getString(KEY_KA_PER_APP, "") ?: ""
+            if (raw.isBlank()) return emptyMap()
+            val map = LinkedHashMap<String, Int>()
+            for (entry in raw.split(',')) {
+                val i = entry.lastIndexOf('=')
+                if (i <= 0) continue
+                val pkg = entry.substring(0, i)
+                val min = entry.substring(i + 1).toIntOrNull() ?: continue
+                if (min >= 0) map[pkg] = min
+            }
+            return map
+        }
+
+    /** 读取某应用的保活时长：优先分应用配置，否则全局默认。 */
+    fun keepAliveMinutesFor(pkg: String): Int = keepAlivePerApp[pkg] ?: keepAliveMinutes
+
+    /** 设置/删除某应用的独立保活时长；minutes<0 表示删除该应用的配置。 */
+    fun setKeepAliveMinutesFor(pkg: String, minutes: Int) {
+        val map = LinkedHashMap(keepAlivePerApp)
+        if (minutes < 0) map.remove(pkg) else map[pkg] = minutes
+        sp.edit().putString(KEY_KA_PER_APP, map.entries.joinToString(",") { "${it.key}=${it.value}" }).apply()
+    }
+
     companion object {
         private const val KEY_INTERVAL = "interval_ms"
         private const val KEY_THRESHOLD = "warn_threshold"
@@ -173,6 +209,11 @@ class Prefs(context: Context) {
         private const val KEY_KEEP_UNTIL = "keepalive_until"
         private const val KEY_KEEP_ORIG_BUCKET = "keepalive_orig_bucket"
         private const val KEY_KEEP_WAS_WHITELISTED = "keepalive_was_whitelisted"
+        private const val KEY_KA_MINUTES = "keepalive_minutes"
+        private const val KEY_KA_PER_APP = "keepalive_per_app"
+
+        /** 全局默认保活时长：10 分钟（原 30 分钟）。 */
+        const val DEFAULT_KA_MINUTES = 10
 
         const val DEFAULT_INTERVAL = 2000L
         const val DEFAULT_THRESHOLD = 85

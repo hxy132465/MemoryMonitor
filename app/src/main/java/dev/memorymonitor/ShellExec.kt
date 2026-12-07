@@ -82,7 +82,7 @@ object ShellExec {
      * 读流逻辑放在独立 FutureTask 里，主线程带超时 get：这样既保留原样
      * 完整读取 stdout/stderr（不丢 smaps 等大输出），又能在任务卡死时脱身。
      */
-    private fun run(argv: Array<String>, timeoutSec: Long): Result {
+    internal fun run(argv: Array<String>, timeoutSec: Long): Result {
         val useShizuku = isAuthorized()
         val holder = ProcessHolder()
         val task = FutureTask {

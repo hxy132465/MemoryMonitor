@@ -33,8 +33,13 @@ class SettingsPanel(
         Prefs.PRESET_BOTTOM_LEFT, Prefs.PRESET_BOTTOM_RIGHT
     )
     private val positionLabels = arrayOf("自由拖动", "左上角", "右上角", "左下角", "右下角")
+    // 保活时长选项：0=不定时，其余为分钟
+    private val kaValues = intArrayOf(5, 10, 15, 30, 60, 120, 0)
+    private val kaLabels = arrayOf("5 分钟", "10 分钟", "15 分钟", "30 分钟", "1 小时", "2 小时", "不定时")
 
     private lateinit var btnInterval: Button
+    private lateinit var btnKeepAliveDefault: Button
+    private lateinit var btnKeepAliveApps: Button
     private lateinit var btnThreshold: Button
     private lateinit var btnSize: Button
     private lateinit var btnOpacity: Button
@@ -115,9 +120,82 @@ class SettingsPanel(
         addView(btnThreshold, LP())
         bottomMargin(btnThreshold, small = true)
 
+        addView(groupLabel("保活时长"))
+        addView(sectionLabel("默认时长（未单独配置的应用用此值）"))
+        btnKeepAliveDefault = choiceButton(kaLabels) { pos, label ->
+            prefs.keepAliveMinutes = kaValues[pos]
+            btnKeepAliveDefault.text = label
+            onChange()
+        }
+        addView(btnKeepAliveDefault, LP())
+        bottomMargin(btnKeepAliveDefault)
+
+        addView(sectionLabel("分应用配置（可为单个应用设不同时长）"))
+        btnKeepAliveApps = Button(host).apply {
+            text = "管理应用时长"
+            isAllCaps = false
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextColor(Color.parseColor("#212121"))
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(Color.WHITE)
+                cornerRadius = dp(8).toFloat()
+                setStroke(dp(1), Color.parseColor("#BDBDBD"))
+            }
+            setOnClickListener { showPerAppKeepAlive() }
+        }
+        addView(btnKeepAliveApps, LP())
+        bottomMargin(btnKeepAliveApps, small = true)
+
         addView(groupLabel("启动"))
         cbBoot = checkBox("开机自动启动") { prefs.bootStart = it }
         addView(cbBoot)
+    }
+
+    /** 分应用保活时长管理：列出已安装应用，逐个设置/清除独立时长。 */
+    private fun showPerAppKeepAlive() {
+        val pm = host.packageManager
+        val apps = try {
+            pm.getInstalledPackages(0)
+                .map { pi -> pi.packageName to pi.applicationInfo?.loadLabel(pm)?.toString() }
+                .filter { (pkg, _) -> pkg != host.packageName }
+                .sortedBy { (_, label) -> label ?: "" }
+        } catch (_: Throwable) { emptyList() }
+        if (apps.isEmpty()) {
+            android.widget.Toast.makeText(host, "未读取到应用列表", android.widget.Toast.LENGTH_SHORT).show()
+            return
+        }
+        val configured = LinkedHashMap(prefs.keepAlivePerApp)
+        val names = apps.map { (pkg, label) ->
+            val cur = configured[pkg]
+            val curText = if (cur == null) "（默认 ${prefs.keepAliveMinutes} 分钟）"
+                else if (cur == 0) "不定时" else "$cur 分钟"
+            "${label ?: pkg}  —  $curText"
+        }.toTypedArray()
+
+        android.app.AlertDialog.Builder(host)
+            .setTitle("选择应用设置保活时长")
+            .setItems(names) { _, which ->
+                val pkg = apps[which].first
+                val label = apps[which].second ?: pkg
+                val checked = kaValues.indexOf(configured[pkg] ?: prefs.keepAliveMinutes).let { if (it >= 0) it else 1 }
+                android.app.AlertDialog.Builder(host)
+                    .setTitle("${label} 的保活时长")
+                    .setSingleChoiceItems(kaLabels, checked) { d, pos ->
+                        val v = kaValues[pos]
+                        if (v == prefs.keepAliveMinutes) prefs.setKeepAliveMinutesFor(pkg, -1)
+                        else prefs.setKeepAliveMinutesFor(pkg, v)
+                        d.dismiss()
+                        onChange()
+                    }
+                    .setNeutralButton("清除（用默认）") { _, _ ->
+                        prefs.setKeepAliveMinutesFor(pkg, -1)
+                        onChange()
+                    }
+                    .setNegativeButton("取消", null)
+                    .show()
+            }
+            .setNegativeButton("关闭", null)
+            .show()
     }
 
     /** 用 Prefs 里的当前值刷新各控件显示（进入页面时调用一次）。 */
@@ -137,6 +215,10 @@ class SettingsPanel(
         cbDefaultExpanded.isChecked = prefs.defaultExpanded
         cbSwap.isChecked = prefs.showSwap
         cbBoot.isChecked = prefs.bootStart
+        val ka = prefs.keepAliveMinutes
+        btnKeepAliveDefault.text = kaLabels[kaValues.indexOf(ka).let { if (it >= 0) it else 1 }]
+        val n = prefs.keepAlivePerApp.size
+        btnKeepAliveApps.text = if (n == 0) "管理应用时长" else "管理应用时长（已配置 $n 个）"
     }
 
     // ---- 小控件 ----

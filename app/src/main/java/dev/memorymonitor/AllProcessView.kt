@@ -561,7 +561,7 @@ class AllProcessView(private val host: ProcessListActivity) : LinearLayout(host)
         Toast.makeText(host, "正在保活 ${p.label}…", Toast.LENGTH_SHORT).show()
         Thread {
             val r = ForegroundKeepAlive.protect(
-                host, pkg, p.label, ForegroundKeepAlive.DEFAULT_MINUTES
+                host, pkg, p.label, ForegroundKeepAlive.minutesFor(host, pkg)
             )
             handler.post {
                 if (host.isFinishing) return@post

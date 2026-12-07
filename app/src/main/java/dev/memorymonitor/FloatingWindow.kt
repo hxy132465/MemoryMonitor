@@ -297,10 +297,13 @@ class FloatingWindow(
     private fun refreshProtect() {
         val btn = btnProtect ?: return
         val st = ForegroundKeepAlive.active(context)
+        val cfg = Prefs(context.applicationContext)
+        val defMin = cfg.keepAliveMinutes
+        val defText = if (defMin <= 0) "不定时" else "$defMin 分钟"
         val text = if (st == null) {
-            "🛡 保护当前应用 ${ForegroundKeepAlive.DEFAULT_MINUTES} 分钟（长按=不定时）"
+            "🛡 保护当前应用 $defText（长按=不定时）"
         } else {
-            "🛡 保护中：${st.label} · 剩 ${ForegroundKeepAlive.remainingText(st)}（点此取消）"
+            "🛡 ${st.label} · 剩 ${ForegroundKeepAlive.remainingText(st)}（点取消·长按延长）"
         }
         if (text == lastProtectText) return
         lastProtectText = text
@@ -312,8 +315,9 @@ class FloatingWindow(
     }
 
     /**
-     * 开启 / 取消临时保活。
-     * @param indefinite true 表示直到手动取消（长按触发）。
+     * 开启 / 取消 / 延长临时保活。
+     * - 未生效：单击=按配置时长保活，长按=不定时。
+     * - 已生效：单击=取消，长按=延长（追加该应用配置的时长）。
      */
     private fun onProtectClick(indefinite: Boolean = false) {
         if (!added) return
@@ -321,8 +325,25 @@ class FloatingWindow(
             Toast.makeText(context, "保活需要 Shizuku 授权", Toast.LENGTH_LONG).show()
             return
         }
-        // 已生效：再点一次即取消
-        if (ForegroundKeepAlive.active(context) != null) {
+        val active = ForegroundKeepAlive.active(context)
+        if (active != null) {
+            // 已生效时长按 = 延长：只推后到期并重设闹钟，不重跑 shell 命令。
+            if (indefinite) {
+                val extra = Prefs(context.applicationContext).keepAliveMinutesFor(active.pkg)
+                btnProtect?.text = "延长中…"
+                lastProtectText = "延长中…"
+                Thread {
+                    val r = ForegroundKeepAlive.extend(context, extra)
+                    handler.post {
+                        if (!added) return@post
+                        lastProtectText = ""
+                        refreshProtect()
+                        Toast.makeText(context, r.message, Toast.LENGTH_SHORT).show()
+                    }
+                }.start()
+                return
+            }
+            // 已生效时单击 = 取消
             btnProtect?.text = "取消中…"
             lastProtectText = "取消中…"
             Thread {
@@ -353,7 +374,7 @@ class FloatingWindow(
                 }
                 return@Thread
             }
-            val minutes = if (indefinite) 0 else ForegroundKeepAlive.DEFAULT_MINUTES
+            val minutes = if (indefinite) 0 else ForegroundKeepAlive.minutesFor(context, fg)
             val r = ForegroundKeepAlive.protect(context, fg, appLabel(fg), minutes)
             handler.post {
                 if (!added) return@post
@@ -361,6 +382,39 @@ class FloatingWindow(
                 refreshProtect()
                 Toast.makeText(context, r.message, Toast.LENGTH_LONG).show()
                 root?.post { applyPosition() }
+            }
+        }.start()
+    }
+
+    /**
+     * 清理列表侧滑保活：对指定包名开启/延长保活，时长取分应用配置。
+     * 与悬浮窗保活按钮、全部进程页共用 ForegroundKeepAlive。
+     */
+    private fun keepAliveBySwipe(pkg: String, label: String) {
+        if (!added) return
+        if (!ShellExec.isAuthorized()) {
+            Toast.makeText(context, "保活需要 Shizuku 授权", Toast.LENGTH_LONG).show()
+            return
+        }
+        if (pkg == context.packageName) {
+            Toast.makeText(context, "不能保护本应用自身", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val cur = ForegroundKeepAlive.active(context)
+        if (cur != null && cur.pkg == pkg) {
+            Thread {
+                val r = ForegroundKeepAlive.extend(context, Prefs(context.applicationContext).keepAliveMinutesFor(pkg))
+                handler.post { Toast.makeText(context, r.message, Toast.LENGTH_SHORT).show() }
+            }.start()
+            return
+        }
+        Toast.makeText(context, "正在保活 $label…", Toast.LENGTH_SHORT).show()
+        Thread {
+            val r = ForegroundKeepAlive.protect(context, pkg, label, ForegroundKeepAlive.minutesFor(context, pkg))
+            handler.post {
+                if (!added) return@post
+                Toast.makeText(context, r.message, Toast.LENGTH_LONG).show()
+                renderRows()
             }
         }.start()
     }
@@ -760,6 +814,13 @@ class FloatingWindow(
             setPadding(dp(6), dp(5), dp(6), dp(5))
             setBackgroundColor(Color.parseColor("#383838"))
         }
+        var keepPkg: String? = null
+        var keepLabel: String = ""
+        val swipe: SwipeKeepAlive = SwipeKeepAlive(root) {
+            keepPkg?.let { SwipeKeepAlive.KeepTarget(it, keepLabel) }
+        }.also { sk ->
+            sk.onFired = { t -> keepAliveBySwipe(t.pkg, t.label) }
+        }
         val check = CheckBox(ctx).apply {
             isClickable = false
             isFocusable = false
@@ -812,8 +873,14 @@ class FloatingWindow(
         shown.forEachIndexed { idx, p ->
             val h = if (idx < cleanRows.size) cleanRows[idx] else CleanRow(context).also { cleanRows.add(it) }
             val k = key(p)
+            h.keepPkg = p.packageName
+            h.keepLabel = p.label
+            h.swipe.bind(!p.packageName.isNullOrBlank() && p.packageName != context.packageName)
+            val keptPkg = ForegroundKeepAlive.active(context)?.pkg
+            val isKept = keptPkg != null && keptPkg == p.packageName
+            h.name.text = if (isKept) "🛡 ${p.label}" else p.label
+            h.root.setBackgroundColor(Color.parseColor(if (isKept) "#2E4A32" else "#383838"))
             h.check.isChecked = selection[k] != false
-            h.name.text = p.label
             h.sub.text = p.identifier
             // 总=PSS 分摊，共享=PSS−独立，保证 独+享=总 且跨进程可加。
             h.memLine.text = "总 ${MemoryReader.formatKb(p.totalKb)}\n独 ${mem(p, p.breakdown.privateKb)} · 享 ${mem(p, p.breakdown.sharedPssKb)}"

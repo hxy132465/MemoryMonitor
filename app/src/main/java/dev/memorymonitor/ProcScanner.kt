@@ -155,6 +155,9 @@ object ProcScanner {
 
     /** 最近一次 smaps 批读的 stderr 首行（用来诊断 awk/cat 不可用、权限拒绝等）。 */
     @Volatile private var lastSmapsErr: String = ""
+
+    /** 最近一次 dumpsys meminfo 的错误（命令不存在 / 权限不足 / 超时）。 */
+    @Volatile private var dumpErr: String = ""
     // 与快照同一时间窗：同一批 pid 反复读 smaps 直接命中，来回切页不再重复读。
     private const val BREAKDOWN_TTL_MS = 20_000L
 
@@ -413,18 +416,24 @@ object ProcScanner {
         }
         if (missing.isEmpty()) return result
 
-        // ① 首选 smaps（PSS 口径，需要 Shizuku Root）。
+        // ① 首选 dumpsys meminfo —— Scene / 内存快照同款路径。
+        //    由 system_server 的 MemBinder 以 system 权限读 smaps 再返回，
+        //    Shizuku ADB（shell）权限即可，无需 Root 直接 open /proc/pid/smaps。
+        val dumpMap = readViaDumpsys()
+        result.putAll(dumpMap)
+
+        // ② dumpsys 没覆盖到的进程，再试 smaps（Shizuku Root 下可直读）。
         var smapsHit = 0
         var lastErr = ""
-        for (batch in missing.chunked(48)) {
+        val rest1 = missing.filter { result[it]?.usable != true }
+        for (batch in rest1.chunked(48)) {
             val m = readSmapsBatch(batch)
             smapsHit += m.size
             if (lastSmapsErr.isNotBlank()) lastErr = lastSmapsErr
             result.putAll(m)
         }
 
-        // ② 次选 ActivityManager.getProcessMemoryInfo：由 system_server 读取再回传，
-        //    普通模式（无 Shizuku）往往也能拿到本应用可见进程的 PSS/Private。
+        // ③ 官方 API 兜底。
         val rest = missing.filter { result[it]?.usable != true }
         var amHit = 0
         if (rest.isNotEmpty()) {
@@ -441,9 +450,11 @@ object ProcScanner {
                 ProcessKiller.shizukuIsRoot() -> "Shizuku Root"
                 else -> "Shizuku ADB"
             })
-            append(" · smaps ").append(smapsHit).append('/').append(missing.size)
+            append(" · dumpsys ").append(dumpMap.size).append('/').append(missing.size)
+            if (rest1.isNotEmpty()) append(" · smaps ").append(smapsHit).append('/').append(rest1.size)
             if (rest.isNotEmpty()) append(" · 官方 ").append(amHit).append('/').append(rest.size)
             if (lastErr.isNotBlank()) append(" · ").append(lastErr)
+            if (dumpErr.isNotBlank()) append(" · ").append(dumpErr)
         }
 
         // 合并进缓存：上次缓存的项 + 本次新读到的项，整体刷新时间戳。
@@ -452,6 +463,109 @@ object ProcScanner {
         breakdownCache = merged
         breakdownCacheAt = System.currentTimeMillis()
         return result
+    }
+
+    /**
+     * 通过 `dumpsys meminfo` 读取全部进程的 PSS 细分——Scene / 内存快照同款路径。
+     *
+     * 为什么这是首选：dumpsys 只是客户端，真正读 smaps 的是 system_server 的
+     * MemBinder（system 权限），再通过 binder 把结果吐回来。因此 Shizuku ADB
+     * （shell uid）权限就能拿到所有进程的 PSS，而 app 直接 open /proc/pid/smaps
+     * 会被内核 ptrace 检查拒绝——这正是之前「独/享一直是横杠」的根因。
+     *
+     * 参考 AOSP dumpsys meminfo 的 App Summary 输出：
+     *   ** MEMINFO in pid 1234 [com.foo] **
+     *    App Summary
+     *      Java Heap:  1,024
+     *      ...
+     *      TOTAL PSS:  8,664   TOTAL RSS: 12,345
+     * 新版有 TOTAL PSS，旧版只有 TOTAL:。PSS 即「总」，私有/共享用官方口径。
+     */
+    private fun readViaDumpsys(): Map<Int, MemBreakdown> {
+        dumpErr = ""
+        // 完整输出（含每个进程的详细表格 TOTAL 行，能拿到 Private Dirty/Clean = USS）。
+        // --local 避免遍历 remote heap 拖慢；一次调用拿全部进程，不做每 pid 一次 binder。
+        // 给 20 秒超时：进程多/慢机器上全量 dumpsys 可能超过默认 12 秒。
+        var r = ShellExec.run(arrayOf("/system/bin/dumpsys", "meminfo", "--local"), 20L)
+        var map = parseDumpsysMeminfo(r.stdout)
+        if (map.isEmpty()) {
+            // 全量超时/被裁（某些 ROM 的 meminfo dump 有 10 秒硬限）：
+            // 退回 -s 摘要模式（只输出 App Summary，极快），用 PSS−System 口径。
+            val r2 = ShellExec.run(arrayOf("/system/bin/dumpsys", "meminfo", "-s", "--local"), 20L)
+            map = parseDumpsysMeminfo(r2.stdout)
+            if (map.isEmpty()) {
+                dumpErr = r.stderr.lineSequence().firstOrNull { it.isNotBlank() }?.trim()?.take(50)
+                    ?: r2.stderr.lineSequence().firstOrNull { it.isNotBlank() }?.trim()?.take(50)
+                    ?: "dumpsys 无输出 (exit ${r.exitCode})"
+            } else {
+                dumpErr = "摘要模式"
+            }
+        }
+        return map
+    }
+
+    /**
+     * 解析 dumpsys meminfo 完整输出。
+     *
+     * 详细表格的 TOTAL 行是官方口径的权威值：
+     *   TOTAL  <Pss Total>  <Private Dirty>  <Private Clean>  ...
+     * 其中 Pss = 总（分摊）、Private Dirty + Private Clean = 独立(USS)。
+     * 共享 = Pss − 独立，与 v4.6 建立的口径一致，且 总 = 独立 + 共享 恒成立。
+     * 同时兼容 App Summary 的 TOTAL PSS / TOTAL RSS（旧版与摘要模式兜底）。
+     */
+    private fun parseDumpsysMeminfo(text: String): Map<Int, MemBreakdown> {
+        val out = HashMap<Int, MemBreakdown>()
+        val header = Regex("""^\s*\*\*\s*MEMINFO in pid\s+(\d+)\s+\[([^\]]*)\]""")
+        // 表格 TOTAL 行：Pss Total / Private Dirty / Private Clean（后面还有 SwapPss 等，忽略）
+        val tableTotal = Regex("""^\s*TOTAL\s+([\d,]+)\s+([\d,]+)\s+([\d,]+)""")
+        val pssRe = Regex("""\bTOTAL PSS:\s*([\d,]+)""")
+        val totalRe = Regex("""^\s*TOTAL:\s*([\d,]+)""")
+        val rssRe = Regex("""\bTOTAL RSS:\s*([\d,]+)""")
+
+        // 每行形如 "  Native Heap  1024  900  0  0 ..."：第 2 个数字起依次 Pss/PrivDirty/PrivClean。
+        // 只需 TOTAL 行，逐分区行不累加（TOTAL 已是官方汇总）。
+        data class Acc(var pss: Long = 0L, var rss: Long = 0L, var privDirty: Long = 0L,
+            var privClean: Long = 0L, var systemFallback: Long = 0L, var inSummary: Boolean = false)
+        var cur: Pair<Int, Acc>? = null
+
+        fun finish() {
+            val (pid, a) = cur ?: return
+            val pss = a.pss
+            if (pid <= 0 || pss <= 0L) return
+            // 优先用表格 TOTAL 行的 Private Dirty+Clean（真实 USS）；
+            // 摘要模式没有该行时，退化为 PSS − System 的近似（在 App Summary 段解析）。
+            val priv = if (a.privDirty + a.privClean > 0L) a.privDirty + a.privClean else a.pss - a.systemFallback
+            val safePriv = priv.coerceIn(0L, pss)
+            out[pid] = MemBreakdown(
+                rssKb = a.rss,
+                pssKb = pss,
+                privateKb = safePriv,
+                sharedKb = pss - safePriv,
+                valid = true,
+                pssBased = true
+            )
+        }
+
+        for (line in text.lineSequence()) {
+            val h = header.find(line)
+            if (h != null) { finish(); cur = (h.groupValues[1].toIntOrNull() ?: -1) to Acc(); continue }
+            val c = cur ?: continue
+            val a = c.second
+            tableTotal.find(line)?.let { m ->
+                a.pss = m.groupValues[1].replace(",", "").toLongOrNull() ?: a.pss
+                a.privDirty = m.groupValues[2].replace(",", "").toLongOrNull() ?: a.privDirty
+                a.privClean = m.groupValues[3].replace(",", "").toLongOrNull() ?: a.privClean
+            }
+            pssRe.find(line)?.let { if (a.pss == 0L) a.pss = it.groupValues[1].replace(",", "").toLongOrNull() ?: 0L }
+            totalRe.find(line)?.let { if (a.pss == 0L) a.pss = it.groupValues[1].replace(",", "").toLongOrNull() ?: 0L }
+            rssRe.find(line)?.let { a.rss = it.groupValues[1].replace(",", "").toLongOrNull() ?: 0L }
+            if (line.contains("App Summary", ignoreCase = true)) a.inSummary = true
+            if (a.inSummary && line.trimStart().startsWith("System:")) {
+                a.systemFallback = line.substringAfter(':').trim().replace(",", "").split(Regex("\\s+"))[0].toLongOrNull() ?: 0L
+            }
+        }
+        finish()
+        return out
     }
 
     /**

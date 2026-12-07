@@ -34,8 +34,12 @@ object ForegroundKeepAlive {
     private const val TAG = "KeepAlive"
     private const val EXPIRY_REQUEST_CODE = 2001
 
-    /** 悬浮窗单击的默认时长（分钟）。 */
-    const val DEFAULT_MINUTES = 30
+    /** 默认保活时长（分钟）：10 分钟。设置页可改全局默认值，也可对单个应用配置。 */
+    const val DEFAULT_MINUTES = Prefs.DEFAULT_KA_MINUTES
+
+    /** 按设置解析某应用的保活时长：分应用配置优先，否则全局默认。 */
+    fun minutesFor(context: Context, pkg: String): Int =
+        Prefs(app(context)).keepAliveMinutesFor(pkg)
     /** 上限 24 小时，避免误操作留下长期状态。 */
     const val MAX_MINUTES = 24 * 60
 
@@ -166,6 +170,29 @@ object ForegroundKeepAlive {
             message = "已保活 ${label.ifBlank { pkg }} · $timeText · $scope$partial",
             measures = measures
         )
+    }
+
+    /**
+     * 延长当前保活的时长。
+     *
+     * 白名单 / 活跃分组 / oom 优先级已经生效，延长只需把到期时间往后推、
+     * 并重设闹钟——不做任何重复 shell 命令，开销极低（不会碰采样频率）。
+     *
+     * @param extraMinutes 在当前剩余时间基础上追加的分钟数；<=0 表示改为不定时。
+     */
+    fun extend(context: Context, extraMinutes: Int): Outcome {
+        val app = app(context)
+        val st = stored(app) ?: return Outcome(false, "当前没有生效的保活")
+        val prefs = Prefs(app)
+        val now = System.currentTimeMillis()
+        val newUntil = if (extraMinutes <= 0) 0L else {
+            val base = if (st.until > now) st.until else now
+            (base + extraMinutes.toLong() * 60_000L).coerceAtMost(now + MAX_MINUTES * 60_000L)
+        }
+        prefs.setKeepAlive(st.pkg, st.label, newUntil, st.origBucket, st.wasWhitelisted)
+        scheduleExpiry(app, newUntil)
+        val timeText = if (newUntil == 0L) "改为直到手动取消" else "剩余 ${remainingText(st.copy(until = newUntil))}"
+        return Outcome(true, "已延长对 ${st.label} 的保活 · $timeText")
     }
 
     // ---- 取消 ----
