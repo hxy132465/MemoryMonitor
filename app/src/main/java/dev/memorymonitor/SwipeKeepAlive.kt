@@ -22,8 +22,9 @@ import kotlin.math.abs
  * 交互：
  * - 长按：手指按住不放 → 光线从顶部顺时针沿边框行进，走满一圈（约 1.1 秒）
  *   即触发保活（[onFired]）；中途松手或纵向滚动则取消。
- * - 侧滑：手指横向滑动（横向位移占主导且超过阈值）→ 取消绕圈，触发 [onSwipe]，
- *   由调用方弹出保活选项菜单（保活时长 / 延长 / 取消保活），点选项后才执行。
+ * - 侧滑：手指横向滑动（横向位移明显占主导）→ 取消绕圈，开始"跟随手指"，
+ *   通过 [onSwipeStart] / [onSwipeDrag] / [onSwipeEnd] 驱动调用方把这一行
+ *   向一侧平移并露出选项（见 [SwipeReveal]）。
  *
  * 事件分发要点：
  * - ACTION_DOWN 返回 true 吞掉，确保收到后续 MOVE，并立即开始绕圈 + 按压反馈。
@@ -46,7 +47,7 @@ class SwipeKeepAlive(
     private var downY = 0f
     private var armed = false          // 已按下、正在绕圈
     private var consumed = false       // 本轮已触发保活，松手前吞掉事件避免误点
-    private var swiped = false         // 本轮已判定为侧滑，松手前吞掉事件避免误触勾选
+    private var swiped = false         // 本轮已判定为侧滑（正在跟随手指），松手前吞掉事件避免误触勾选
     private var enabled = true         // 该项是否可保活（有包名且非本应用）
     private var dirLocked = false      // 本次手势方向是否已锁定（避免横跳）
     private var horizontal = false     // 锁定方向：true=水平(侧滑)，false=纵向(滚动)
@@ -62,13 +63,15 @@ class SwipeKeepAlive(
 
     /** 判定方向锁定的最小位移：超过它才决定这次是横滑还是竖滚。 */
     private val lockSlop = (view.resources.displayMetrics.density * 8).toInt()
-    /** 水平手势下，横向位移超过该像素即触发侧滑弹出选项菜单。 */
-    private val swipeSlop = (view.resources.displayMetrics.density * 16).toInt()
 
     /** 绕圈走满（长按）后通知外部直接保活（在 UI 线程）。 */
     var onFired: ((KeepTarget) -> Unit)? = null
-    /** 横向侧滑后通知外部弹出保活选项菜单（在 UI 线程），由用户点选项再执行。 */
-    var onSwipe: ((KeepTarget) -> Unit)? = null
+    /** 横向滑动刚成立：外部可在此收起别的行、准备跟随。 */
+    var onSwipeStart: (() -> Unit)? = null
+    /** 横向拖动中：dx 为相对按下点的水平位移（带符号，左负右正）。 */
+    var onSwipeDrag: ((Float) -> Unit)? = null
+    /** 松手：外部按最终位移决定吸附到打开还是关闭。 */
+    var onSwipeEnd: (() -> Unit)? = null
     /** 普通点击（未触发长按/侧滑）时的回调，供调用方做按压反馈 / 勾选切换等。 */
     var onPress: (() -> Unit)? = null
 
@@ -149,6 +152,8 @@ class SwipeKeepAlive(
                     return true
                 }
                 if (!armed) {
+                    // 侧滑已成立：继续把位移交给外部，让这一行跟着手指走。
+                    if (swiped) onSwipeDrag?.invoke(dx)
                     return swiped || consumed
                 }
                 if (adx > lockSlop || ady > lockSlop) dragged = true
@@ -167,14 +172,17 @@ class SwipeKeepAlive(
                     }
                 }
                 if (dirLocked && horizontal) {
-                    // 水平手势：阻止父 ScrollView 抢事件，持续消费直到弹菜单。
+                    // 水平手势：阻止父 ScrollView 抢事件，持续消费直到松手。
                     v.parent?.requestDisallowInterceptTouchEvent(true)
-                    if (!swiped && adx > swipeSlop) {
+                    if (!swiped) {
+                        // 方向一成立就开始跟随手指，不再等一个固定阈值——否则
+                        // 「滑了但没反应」的错觉很明显，菜单也是突然蹦出来的。
                         releasePress()
                         armed = false
                         swiped = true
-                        target()?.let { onSwipe?.invoke(it) }
+                        onSwipeStart?.invoke()
                     }
+                    onSwipeDrag?.invoke(dx)
                     return true
                 }
                 if (dirLocked && !horizontal) {
@@ -230,7 +238,11 @@ class SwipeKeepAlive(
                 consumed = false
                 pressShown = false
                 if (wasScrolling) return true          // 滚动列表后松手，不算点击
-                if (wasSwiped) return true            // 侧滑已弹菜单，吞掉避免误触勾选
+                if (wasSwiped) {
+                    // 侧滑松手：交给外部按最终位移吸附（打开 / 弹回），并吞掉 UP。
+                    onSwipeEnd?.invoke()
+                    return true
+                }
                 if (wasConsumed) return true          // 长按已触发保活，吞掉避免重复
                 if (wasTap) {
                     // 轻点：交给调用方切换勾选（因为 DOWN 已被本监听器消费，

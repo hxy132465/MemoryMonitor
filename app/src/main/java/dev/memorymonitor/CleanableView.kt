@@ -85,14 +85,16 @@ class CleanableView(private val host: ProcessListActivity) : LinearLayout(host) 
     private fun appView(p: ProcScanner.Proc, convertView: View?, parent: ViewGroup?): View {
         val row: View
         val h: Row
-        if (convertView is LinearLayout && convertView.tag is Row) {
+        if (convertView is SwipeReveal && convertView.tag is Row) {
             row = convertView
             h = row.tag as Row
         } else {
             h = Row(host) { pkg, label -> keepAliveBySwipe(pkg, label) }
-            row = h.root
+            row = h.reveal
             row.tag = h
         }
+        // 复用的行可能还停在上一次的打开位移上：先复位，菜单选项按当前应用重填。
+        h.reveal.closeNow()
         val key = p.key()
         // 长按保活：光线绕满一圈触发；仅对有包名且非本应用的目标启用。
         val canKeep = !p.packageName.isNullOrBlank() && p.packageName != host.packageName
@@ -129,7 +131,89 @@ class CleanableView(private val host: ProcessListActivity) : LinearLayout(host) 
         val isExpanded = expandedKeys.contains(key)
         h.expand.text = if (isExpanded) "▾" else "▸"
         h.expand.setOnClickListener { toggleExpand(key) }
+        // 侧滑时按当前行的应用状态现填选项（保活 / 延长 / 取消）。
+        h.prepareMenu = { fillKeepMenu(h, p) }
         return row
+    }
+
+    /** 侧滑露出的选项：三个按钮填满行高，点完立刻收回。 */
+    private fun fillKeepMenu(h: Row, p: ProcScanner.Proc) {
+        val host = h.reveal.menuHost
+        host.removeAllViews()
+        host.setBackgroundColor(Color.parseColor("#263238"))
+        val pkg = p.packageName ?: ""
+        val label = p.label
+        val cfgMin = prefs.keepAliveMinutesFor(pkg)
+        val cur = ForegroundKeepAlive.active(this.host)
+        val isThis = cur != null && cur.pkg == pkg
+
+        fun item(text: String, bg: String, click: () -> Unit) {
+            val b = TextView(this.host).apply {
+                this.text = text
+                setTextColor(Color.WHITE)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                gravity = Gravity.CENTER
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    setColor(Color.parseColor(bg))
+                    cornerRadius = px(3).toFloat()
+                }
+                setOnClickListener {
+                    h.reveal.close()
+                    click()
+                }
+            }.also { Anim.bindPress(it) }
+            host.addView(b, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f).apply {
+                marginStart = px(2)
+                marginEnd = px(2)
+                topMargin = px(4)
+                bottomMargin = px(4)
+            })
+        }
+
+        if (isThis) {
+            item("＋${cfgMin}分", "#2E7D32") { keepAliveMenuAction(pkg, label, Mode.EXTEND, cfgMin) }
+            item("不定时", "#00838F") { keepAliveMenuAction(pkg, label, Mode.EXTEND, 0) }
+            item("取消保活", "#C62828") { keepAliveMenuAction(pkg, label, Mode.CANCEL, 0) }
+        } else {
+            item("保活${cfgMin}分", "#2E7D32") { keepAliveMenuAction(pkg, label, Mode.PROTECT, cfgMin) }
+            item("不定时", "#00838F") { keepAliveMenuAction(pkg, label, Mode.PROTECT, 0) }
+            if (cur != null) {
+                item("取消保活", "#C62828") {
+                    keepAliveMenuAction(cur.pkg, cur.label, Mode.CANCEL, 0)
+                }
+            } else {
+                item("收起", "#455A64") { }
+            }
+        }
+    }
+
+    private enum class Mode { PROTECT, EXTEND, CANCEL }
+
+    /** 侧滑选项的执行入口：与悬浮窗、全部进程页共用同一套保活逻辑。 */
+    private fun keepAliveMenuAction(pkg: String, label: String, mode: Mode, minutes: Int) {
+        if (mode != Mode.CANCEL && pkg == host.packageName) {
+            Toast.makeText(host, "不能保护本应用自身", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (!ShellExec.isAuthorized()) {
+            Toast.makeText(host, "保活需要 Shizuku 授权", Toast.LENGTH_LONG).show()
+            return
+        }
+        if (mode != Mode.CANCEL) Toast.makeText(host, "正在保活 $label…", Toast.LENGTH_SHORT).show()
+        Thread {
+            val r = when (mode) {
+                Mode.PROTECT -> ForegroundKeepAlive.protect(host, pkg, label, minutes)
+                Mode.EXTEND -> ForegroundKeepAlive.extend(host, minutes)
+                Mode.CANCEL -> ForegroundKeepAlive.cancel(host)
+            }
+            handler.post {
+                if (host.isFinishing) return@post
+                Toast.makeText(host, r.message, Toast.LENGTH_LONG).show()
+                adapter.notifyDataSetChanged()
+            }
+        }.start()
     }
 
     init {
@@ -538,6 +622,8 @@ class CleanableView(private val host: ProcessListActivity) : LinearLayout(host) 
         var keepLabel: String = ""
         var swipe: SwipeKeepAlive? = null
         var lastKept: Boolean? = null   // 保活状态翻转检测，用于一次性动效
+        /** 侧滑刚成立时由外部填选项（需要知道当前行的应用）。 */
+        var prepareMenu: (() -> Unit)? = null
 
         val root = LinearLayout(ctx).apply {
             orientation = HORIZONTAL
@@ -545,6 +631,8 @@ class CleanableView(private val host: ProcessListActivity) : LinearLayout(host) 
             setPadding(px(8), px(7), px(10), px(7))
             setBackgroundColor(Color.WHITE)
         }
+        /** 侧滑露出选项的容器：内容(root)在上层，选项藏在背后贴边。 */
+        val reveal = SwipeReveal(ctx, root)
         val check = CheckBox(ctx).apply { isFocusable = false }
         val name = TextView(ctx).apply {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
@@ -605,7 +693,15 @@ class CleanableView(private val host: ProcessListActivity) : LinearLayout(host) 
                 if (pkg != null) SwipeKeepAlive.KeepTarget(pkg, keepLabel) else null
             }.also { sk ->
                 sk.onFired = { t -> onKeepAlive(t.pkg, t.label) }
-                // 按压反馈已由 SwipeKeepAlive 在 ACTION_DOWN/UP 内部处理
+                // 侧滑：整行跟着手指平移，选项从空出来的那一侧滑入。
+                sk.onSwipeStart = {
+                    prepareMenu?.invoke()
+                    reveal.beginDrag()
+                }
+                sk.onSwipeDrag = { dx -> reveal.drag(dx) }
+                sk.onSwipeEnd = { reveal.endDrag() }
+                // 点空白处：菜单开着就先收回，否则什么也不做（勾选走复选框）。
+                sk.onPress = { if (reveal.isOpen) reveal.close() }
             }
         }
     }

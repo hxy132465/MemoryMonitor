@@ -75,11 +75,23 @@ object Anim {
         bindGlow(v)
         v.setOnTouchListener { _, e ->
             when (e.actionMasked) {
-                MotionEvent.ACTION_DOWN -> pressDown(v)
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> pressUp(v)
+                // 关键：这里不能手动改 isPressed。View.onTouchEvent 在 ACTION_UP
+                // 时靠 PFLAG_PRESSED 判断是否 performClick——若在 touch listener
+                // 里提前把 isPressed 清成 false，onClick 就永远不会触发（表现为
+                // 「点按钮没反应」，例如悬浮窗的内存清理面板打不开）。系统自会
+                // 在 DOWN/UP 时维护 pressed，RippleDrawable 的水波纹照常显示。
+                MotionEvent.ACTION_DOWN -> pressAlpha(v, 0.72f, 90)
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> pressAlpha(v, 1f, 120)
             }
             false // 不拦截，保证 OnClick / OnLongClick 正常
         }
+    }
+
+    /** 只改透明度、不碰 isPressed 的按压反馈，专供 bindPress 这类可点击控件使用。 */
+    private fun pressAlpha(view: View, to: Float, duration: Long) {
+        if (!enabled(view.context)) return
+        view.animate().alpha(to).setDuration(duration)
+            .setInterpolator(DecelerateInterpolator()).start()
     }
 
     /**

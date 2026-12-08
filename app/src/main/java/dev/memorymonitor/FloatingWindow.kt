@@ -77,8 +77,8 @@ class FloatingWindow(
     private val treeAnimated = mutableSetOf<String>()
     private var treeGen = 0
     private var cleanPanelVisible = false
-    // 侧滑弹出的保活选项菜单：当前展开菜单的行 key（null 表示无）。侧滑同一行收起。
-    private var swipeMenuKey: String? = null
+    // 侧滑露出选项：同一时刻只允许一行打开，打开新行会自动收起旧行。
+    private var openReveal: SwipeReveal? = null
     private var scanning = false
     private var cleaning = false
     // 上次成功扫描候选的时刻：面板反复展开/收起、短时间重复点击时直接复用，
@@ -155,7 +155,7 @@ class FloatingWindow(
         treeAnimated.clear()
         treeGen++
         cleanPanelVisible = false
-        swipeMenuKey = null
+        openReveal = null
         lastInfo = null
         lastPercent = -1
         lastSummary = ""
@@ -222,9 +222,10 @@ class FloatingWindow(
         val h = root?.height?.takeIf { it > 0 }?.let { it } ?: dp(70)
         val margin = dp(12)
 
-        // Clamp helper: keep the window inside the screen.
+        // Clamp helper: keep the window inside the screen. 顶部不再强制留状态栏
+        // 高度——窗口可以一直拖到屏幕最上沿（y = 0）。
         fun clampX(x: Int) = x.coerceIn(0, (screen.width() - w - margin).coerceAtLeast(0))
-        fun clampY(y: Int) = y.coerceIn(dp(48), (screen.height() - h - margin).coerceAtLeast(dp(48)))
+        fun clampY(y: Int) = y.coerceIn(0, (screen.height() - h - margin).coerceAtLeast(0))
 
         when (prefs.positionPreset) {
             Prefs.PRESET_TOP_LEFT -> {
@@ -464,68 +465,81 @@ class FloatingWindow(
         }
     }
 
-    /** 侧滑弹出该行的保活选项菜单；重复侧滑同一行则收起。 */
-    private fun showKeepMenu(k: String) {
-        swipeMenuKey = if (swipeMenuKey == k) null else k
-        renderRows()
-        root?.post { applyPosition() }
+    /**
+     * 侧滑开始：先把别的行收起，再把这一行的选项条准备好。
+     *
+     * 选项是"藏在这一行背后"的，行往一侧滑、选项从同侧填满空出来的位置，
+     * 不再是以前那种在行下方插一条菜单把列表整体撑高的做法。
+     */
+    private fun prepareKeepMenu(reveal: SwipeReveal, p: ProcScanner.Proc) {
+        val prev = openReveal
+        if (prev != null && prev !== reveal) prev.closeNow()
+        fillKeepMenu(reveal, p)
+        openReveal = reveal
     }
 
-    /** 侧滑菜单项：按应用状态给出 保活/延长/不定时/取消，点击后立即执行并收起菜单。 */
-    private fun buildKeepMenu(k: String, p: ProcScanner.Proc): View {
-        val wrap = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setBackgroundColor(Color.parseColor("#2C3E50"))
-            setPadding(dp(8), dp(4), dp(8), dp(6))
-            gravity = Gravity.CENTER_VERTICAL
-        }
+    /** 侧滑选项：按当前保活状态给出 保活 / 延长 / 不定时 / 取消，点完立即收回。 */
+    private fun fillKeepMenu(reveal: SwipeReveal, p: ProcScanner.Proc) {
+        val host = reveal.menuHost
+        host.removeAllViews()
+        host.setBackgroundColor(Color.parseColor("#263238"))
+
         val pkg = p.packageName ?: ""
         val label = p.label
         val cfgMin = Prefs(context.applicationContext).keepAliveMinutesFor(pkg)
         val cur = ForegroundKeepAlive.active(context)
         val isThis = cur != null && cur.pkg == pkg
 
-        fun item(text: String, color: String, click: () -> Unit) {
-            val b = miniButton(text).apply {
-                setTextColor(Color.parseColor(color))
-                setPadding(dp(6), dp(8), dp(6), dp(8))
+        fun item(text: String, bg: String, click: () -> Unit) {
+            val b = TextView(context).apply {
+                this.text = text
+                setTextColor(Color.WHITE)
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10f)
+                gravity = Gravity.CENTER
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(dp(2), 0, dp(2), 0)
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor(bg))
+                    cornerRadius = dp(3).toFloat()
+                }
                 setOnClickListener {
-                    swipeMenuKey = null
+                    reveal.close()
                     click()
                 }
-            }
-            Anim.bindPress(b)
-            wrap.addView(b, LinearLayout.LayoutParams(
-                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
-            ).apply { rightMargin = dp(3) })
+            }.also { Anim.bindPress(it) }
+            host.addView(b, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
+                marginStart = dp(1)
+                marginEnd = dp(1)
+            })
         }
 
         if (isThis) {
-            // 已是保活目标：延长 / 不定时 / 取消
-            item("＋${cfgMin}分", "#B9F6CA") {
+            item("＋${cfgMin}分", "#2E7D32") {
                 keepAliveAction(pkg, label, KeepMode.EXTEND, cfgMin)
             }
-            item("不定时", "#80DEEA") {
+            item("不定时", "#00838F") {
                 keepAliveAction(pkg, label, KeepMode.EXTEND, 0)
             }
-            item("取消保活", "#FFCDD2") {
+            item("取消保活", "#C62828") {
                 keepAliveAction(pkg, label, KeepMode.CANCEL)
             }
         } else {
-            // 未保活：按配置时长 / 不定时（取消项仅在其他应用保活中时提供）
-            item("保活 ${cfgMin}分", "#B9F6CA") {
+            item("保活${cfgMin}分", "#2E7D32") {
                 keepAliveAction(pkg, label, KeepMode.PROTECT, cfgMin)
             }
-            item("不定时", "#80DEEA") {
+            item("不定时", "#00838F") {
                 keepAliveAction(pkg, label, KeepMode.PROTECT, 0)
             }
             if (cur != null) {
-                item("取消${cur.label}", "#FFCDD2") {
+                item("取消保活", "#C62828") {
                     keepAliveAction(cur.pkg, cur.label, KeepMode.CANCEL)
                 }
+            } else {
+                // 没有正在保活的应用：第三格给个"收起"，避免出现无效按钮。
+                item("收起", "#455A64") { }
             }
         }
-        return wrap
     }
 
     private fun appLabel(pkg: String): String = try {
@@ -703,7 +717,7 @@ class FloatingWindow(
         val dm0 = context.resources.displayMetrics
         val listW = minOf(dp(244), (dm0.widthPixels - dp(24)).coerceAtLeast(dp(150)))
         // 其余控件（顶部内存块/两个按钮/状态行/统计/全选刷新/记住勾选/清理键/内边距）约 290dp
-        val listMaxH = (dm0.heightPixels - dp(48) - dp(12) - dp(290)).coerceAtLeast(dp(72))
+        val listMaxH = (dm0.heightPixels - dp(8) - dp(290)).coerceAtLeast(dp(72))
         val listH = minOf(dp(190), listMaxH)
         panel.addView(scroll, LinearLayout.LayoutParams(
             listW, listH
@@ -786,8 +800,8 @@ class FloatingWindow(
      *
      * 规则（悬浮窗带 FLAG_LAYOUT_NO_LIMITS，不加限制就能被拖到屏幕外找不回来）：
      * - 水平：0 ≤ x ≤ 屏宽 − 窗宽，左右都不许出界；
-     * - 垂直：顶部至少留出状态栏高度，不遮挡时间/信号；底部不越过屏幕下沿；
-     * - 窗口本身比可用高度还高时（展开清理列表），贴顶显示而不是悬空。
+     * - 垂直：0 ≤ y ≤ 屏高 − 窗高，可以一直拖到屏幕最顶部（允许盖住状态栏）；
+     * - 窗口本身比屏幕还高时（展开清理列表），贴顶显示，先保证顶部完整可见。
      */
     private fun clampWindowPos(x: Int, y: Int): IntArray {
         val dm = context.resources.displayMetrics
@@ -795,13 +809,10 @@ class FloatingWindow(
         val sh = dm.heightPixels
         val w = root?.width?.takeIf { it > 0 } ?: dp(150)
         val h = root?.height?.takeIf { it > 0 } ?: dp(70)
-        val topLimit = dp(48)
         val edge = dp(2)   // 留 2dp 余量，避免圆角/阴影被屏幕边缘切掉
         val maxX = (sw - w - edge).coerceAtLeast(0)
-        val maxY = (sh - h - edge).coerceAtLeast(topLimit)
-        // 窗口比屏幕还高时（面板来不及收缩），贴顶并保证至少能操作到底部。
-        val minY = topLimit.coerceAtMost(maxY)
-        return intArrayOf(x.coerceIn(0, maxX), y.coerceIn(minY, maxY))
+        val maxY = (sh - h - edge).coerceAtLeast(0)
+        return intArrayOf(x.coerceIn(0, maxX), y.coerceIn(0, maxY))
     }
 
     private fun attachTouch(view: View) {
@@ -925,7 +936,8 @@ class FloatingWindow(
         // 用整窗高度判断：面板只是窗口的一部分，只量面板会低估溢出量。
         if (r.height <= 0) return
         val dm = context.resources.displayMetrics
-        val avail = dm.heightPixels - dp(48) - dp(12)
+        // 窗口现在可以贴到屏幕最顶部（y=0），可用高度就是整块屏幕减去极小余量。
+        val avail = dm.heightPixels - dp(6)
         val over = r.height - avail
         if (over <= 0) return
         val lp = s.layoutParams
@@ -1017,15 +1029,27 @@ class FloatingWindow(
         var lastKept: Boolean? = null   // 保活状态翻转检测，用于一次性动效
         /** 轻点整行时执行（切换勾选）。由 renderRows 按当前 key 注入。 */
         var onTap: (() -> Unit)? = null
+        /** 侧滑刚成立：收掉别的行、把本行选项准备好。 */
+        var onSwipePrepare: (() -> Unit)? = null
+
+        /** 侧滑露出选项的容器：内容(root)在上层，选项条藏在背后贴边。 */
+        val reveal = SwipeReveal(ctx, root)
         val swipe: SwipeKeepAlive = SwipeKeepAlive(root) {
             keepPkg?.let { SwipeKeepAlive.KeepTarget(it, keepLabel) }
         }.also { sk ->
             sk.onFired = { t -> keepAliveBySwipe(t.pkg, t.label) }   // 长按：直接保活
-            sk.onSwipe = { t -> showKeepMenu(t.pkg) }                 // 侧滑：弹出选项菜单
-            // 轻点：切换勾选。SwipeKeepAlive 在 DOWN 时消费了事件，行的
-            // OnClickListener 不会被触发，所以必须由这里回调，否则勾选永远点不动。
-            sk.onPress = { onTap?.invoke() }
-            // 按压反馈已由 SwipeKeepAlive 在 ACTION_DOWN/UP 内部处理
+            // 侧滑：行跟着手指平移，选项从空出来的那一侧滑入。
+            sk.onSwipeStart = {
+                onSwipePrepare?.invoke()
+                reveal.beginDrag()
+            }
+            sk.onSwipeDrag = { dx -> reveal.drag(dx) }
+            sk.onSwipeEnd = { reveal.endDrag() }
+            // 轻点：菜单开着就先收回菜单，否则切换勾选。SwipeKeepAlive 在 DOWN 时
+            // 消费了事件，行的 OnClickListener 不会被触发，必须由这里回调。
+            sk.onPress = {
+                if (reveal.isOpen) reveal.close() else onTap?.invoke()
+            }
         }
         val check = CheckBox(ctx).apply {
             isClickable = false
@@ -1083,6 +1107,9 @@ class FloatingWindow(
     private fun renderRows() {
         val box = listBox ?: return
         box.removeAllViews()
+        // 重建列表时把所有"露出选项"的行复位，避免复用后停在一半的位置。
+        openReveal?.closeNow()
+        openReveal = null
         val shown = cleanItems.take(MAX_CLEAN_ROWS)
         shown.forEachIndexed { idx, p ->
             val h = if (idx < cleanRows.size) cleanRows[idx] else CleanRow(context).also { cleanRows.add(it) }
@@ -1116,18 +1143,15 @@ class FloatingWindow(
                 h.check.isChecked = checked
                 updateCleanStats()
             }
-            h.expand.setOnClickListener { toggleExpand(k) }
-            box.addView(h.root, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = if (swipeMenuKey == k) 0 else dp(2) })
-            // 侧滑该行 → 在行下方展开保活选项菜单（时长/延长/取消）；再滑收起。
-            if (swipeMenuKey == k) {
-                val menu = buildKeepMenu(k, p)
-                box.addView(menu, LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { bottomMargin = dp(2) })
-                Anim.fadeIn(menu)
+            h.onSwipePrepare = {
+                // 复用行可能还停在上一次打开的偏移上，先复位再按当前应用重填选项。
+                h.reveal.closeNow()
+                prepareKeepMenu(h.reveal, p)
             }
+            h.expand.setOnClickListener { toggleExpand(k) }
+            box.addView(h.reveal, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(2) })
             if (isExpanded) box.addView(buildTreeView(k, p))
         }
         if (cleanItems.size > MAX_CLEAN_ROWS) {
