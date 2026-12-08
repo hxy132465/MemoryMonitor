@@ -60,6 +60,7 @@ class FloatingWindow(
     private var cleanPanel: LinearLayout? = null
     private var tvCleanStatus: TextView? = null
     private var listBox: LinearLayout? = null
+    private var listScroll: ScrollView? = null
     private var tvCleanStats: TextView? = null
     private var btnSelectAll: TextView? = null
     private var btnRefreshClean: TextView? = null
@@ -649,6 +650,20 @@ class FloatingWindow(
         root.addView(detailBox)
 
         attachTouch(root)
+        // 展开清理列表后高度会变：每次真正完成布局都再夹一次，保证整窗（含底部
+        // 清理键）留在屏幕内。已收缩过就不会再触发，不会反复抖动。
+        root.addOnLayoutChangeListener { v, _, t, _, b, _, oldT, _, oldB ->
+            if (cleanPanelVisible && (b - t) != (oldB - oldT)) {
+                // 放到下一帧处理：布局过程中改 LayoutParams 会触发额外的请求，
+                // 延后一拍既安全又只多跑一次（收缩后高度不再变化，不会循环）。
+                v.post {
+                    if (added && cleanPanelVisible) {
+                        fitCleanPanel()
+                        applyPosition()
+                    }
+                }
+            }
+        }
         return root
     }
 
@@ -676,14 +691,22 @@ class FloatingWindow(
         val scroll = ScrollView(context).apply {
             setBackgroundColor(Color.TRANSPARENT)
         }
+        listScroll = scroll
         listBox = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
         }
         scroll.addView(listBox, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ))
+        // 尺寸按屏幕算，保证展开后整个面板（尤其是底部「清理所选」）一定在屏幕内：
+        // 列表高度 = min(190dp, 屏高 − 顶部状态栏 − 底部余量 − 其余控件占用)。
+        val dm0 = context.resources.displayMetrics
+        val listW = minOf(dp(244), (dm0.widthPixels - dp(24)).coerceAtLeast(dp(150)))
+        // 其余控件（顶部内存块/两个按钮/状态行/统计/全选刷新/记住勾选/清理键/内边距）约 290dp
+        val listMaxH = (dm0.heightPixels - dp(48) - dp(12) - dp(290)).coerceAtLeast(dp(72))
+        val listH = minOf(dp(190), listMaxH)
         panel.addView(scroll, LinearLayout.LayoutParams(
-            dp(244), dp(190)
+            listW, listH
         ).apply { topMargin = dp(4) })
 
         tvCleanStats = TextView(context).apply {
@@ -730,6 +753,8 @@ class FloatingWindow(
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
             gravity = Gravity.CENTER
+            // 固定高度：文字永远有完整的一行空间，不会被列表挤成"没有字"的紫色条。
+            minHeight = dp(36)
             setPadding(dp(8), dp(8), dp(8), dp(8))
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#6A1B9A"))
@@ -738,7 +763,7 @@ class FloatingWindow(
             setOnClickListener { doClean() }
         }.also { Anim.bindPress(it) }
         panel.addView(btnDoClean, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(36)
         ).apply { topMargin = dp(4) })
 
         return panel
@@ -771,9 +796,12 @@ class FloatingWindow(
         val w = root?.width?.takeIf { it > 0 } ?: dp(150)
         val h = root?.height?.takeIf { it > 0 } ?: dp(70)
         val topLimit = dp(48)
-        val maxX = (sw - w).coerceAtLeast(0)
-        val maxY = (sh - h).coerceAtLeast(topLimit)
-        return intArrayOf(x.coerceIn(0, maxX), y.coerceIn(topLimit, maxY))
+        val edge = dp(2)   // 留 2dp 余量，避免圆角/阴影被屏幕边缘切掉
+        val maxX = (sw - w - edge).coerceAtLeast(0)
+        val maxY = (sh - h - edge).coerceAtLeast(topLimit)
+        // 窗口比屏幕还高时（面板来不及收缩），贴顶并保证至少能操作到底部。
+        val minY = topLimit.coerceAtMost(maxY)
+        return intArrayOf(x.coerceIn(0, maxX), y.coerceIn(minY, maxY))
     }
 
     private fun attachTouch(view: View) {
@@ -874,8 +902,40 @@ class FloatingWindow(
         cleanPanel?.visibility = if (cleanPanelVisible) View.VISIBLE else View.GONE
         btnClean?.text = if (cleanPanelVisible) "▾ 收起清理列表" else "⚡ 内存清理（点此勾选）"
         if (cleanPanelVisible) Anim.fadeIn(cleanPanel)
-        root?.post { applyPosition() }
+        root?.post {
+            // 先用真实布局高度兜一次底（不同 ROM 字体缩放会让"估算值"失效），
+            // 再贴边——顺序不能反，否则会按溢出前的高度算位置。
+            fitCleanPanel()
+            applyPosition()
+        }
         if (cleanPanelVisible) scanClean()
+    }
+
+    /**
+     * 面板实测高度超出屏幕可用高度时，压缩列表区域。
+     *
+     * 这是「打开清理列表后清理键没有字」的根因修复：面板比屏幕高时，底部
+     * 「清理所选」被裁到屏幕外，只剩一条没有文字的紫色边。压缩列表后，
+     * 清理键一定完整落在屏幕内。列表仍可滚动，不丢内容。
+     */
+    private fun fitCleanPanel() {
+        if (cleanPanel == null) return
+        val s = listScroll ?: return
+        val r = root ?: return
+        // 用整窗高度判断：面板只是窗口的一部分，只量面板会低估溢出量。
+        if (r.height <= 0) return
+        val dm = context.resources.displayMetrics
+        val avail = dm.heightPixels - dp(48) - dp(12)
+        val over = r.height - avail
+        if (over <= 0) return
+        val lp = s.layoutParams
+        val newH = (lp.height - over).coerceAtLeast(dp(60))
+        if (newH < lp.height) {
+            lp.height = newH
+            s.layoutParams = lp
+            // 列表压缩后窗口会变矮，必须重排完再贴边，否则按旧高度算位置。
+            r.post { if (added && cleanPanelVisible) applyPosition() }
+        }
     }
 
     private fun key(p: ProcScanner.Proc): String = p.packageName ?: p.identifier

@@ -72,6 +72,7 @@ object Anim {
      */
     fun bindPress(view: View?) {
         val v = view ?: return
+        bindGlow(v)
         v.setOnTouchListener { _, e ->
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> pressDown(v)
@@ -82,19 +83,46 @@ object Anim {
     }
 
     /**
+     * 按压「光圈」：在控件上叠一层水波纹，手指一沾就从按下点向外扩散。
+     *
+     * 之所以用 foreground 而不是 background：这些按钮/行的 background 已经被
+     * 圆角纯色占用，foreground 是独立图层，不会覆盖底色，也不会参与测量，
+     * 因此绝不会改变文字布局或把字压扁。minSdk 26，各版本 View 都支持 foreground。
+     */
+    fun bindGlow(view: View?, cornerRadiusDp: Float = 4f, color: Int = 0x59FFFFFF) {
+        val v = view ?: return
+        val d = v.resources.displayMetrics.density
+        val mask = android.graphics.drawable.GradientDrawable().apply {
+            setColor(Color.WHITE)
+            cornerRadius = cornerRadiusDp * d
+        }
+        try {
+            v.foreground = android.graphics.drawable.RippleDrawable(
+                android.content.res.ColorStateList.valueOf(color), null, mask
+            )
+        } catch (_: Throwable) {
+            // 极少数定制 ROM 关闭了 foreground，降级为仅 alpha 反馈。
+        }
+    }
+
+    /**
      * 按下：立即变暗反馈（按下瞬间即生效）。
      *
      * 关键：绝不再用 scaleX/scaleY 缩放包含文字的 View —— 缩放会把 TextView 的
      * 字在纵向压扁，正是"清理按钮把字压扁"的根因。alpha 不改变字形，反馈同样明确。
      */
     fun pressDown(view: View) {
+        // 先置 pressed，让水波纹（foreground）立刻从按下点扩散；
+        // 这一步与动画缩放设置无关，即使系统关了动画也看得到光圈。
+        view.isPressed = true
         if (!enabled(view.context)) return
-        view.animate().alpha(0.78f)
+        view.animate().alpha(0.72f)
             .setDuration(90).setInterpolator(DecelerateInterpolator()).start()
     }
 
-    /** 松手：恢复不透明。 */
+    /** 松手：恢复不透明，水波纹自行淡出。 */
     fun pressUp(view: View) {
+        view.isPressed = false
         if (!enabled(view.context)) return
         view.animate().alpha(1f)
             .setDuration(120).setInterpolator(DecelerateInterpolator()).start()

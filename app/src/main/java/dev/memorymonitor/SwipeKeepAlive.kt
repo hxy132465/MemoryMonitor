@@ -54,6 +54,10 @@ class SwipeKeepAlive(
     private var scrolling = false      // 本次手势已被判定为「滚动列表」，由本类驱动
     private var scrollRef: android.widget.ScrollView? = null
     private var scrollTop0 = 0         // 手势开始时的 scrollY
+    private var pressFx: Runnable? = null   // 延迟出效果的计时任务（1 秒空档）
+
+    /** 按下后多久才出现按压动效：这段空档内轻点/滑走都不会有光圈。 */
+    private val pressDelayMs = 1000L
 
     /** 判定方向锁定的最小位移：超过它才决定这次是横滑还是竖滚。 */
     private val lockSlop = (view.resources.displayMetrics.density * 8).toInt()
@@ -119,10 +123,10 @@ class SwipeKeepAlive(
                 // 关键：DOWN 时就阻止父 ScrollView 拦截，否则纵向/横向拖动一开始
                 // 就被父容器抢走，行收不到后续 MOVE，侧滑/长按都失效。
                 v.parent?.requestDisallowInterceptTouchEvent(true)
-                // 按下：立即反馈 + 开始绕圈。吞掉 DOWN 才能收到 MOVE 判定方向。
-                Anim.pressDown(view)
+                // 先不播任何动效：轻点勾选、快速划动都不该闪光圈。
+                // 手指按住满 1 秒才「起效」，避免点一下就出现绕圈/高亮。
                 armed = true
-                startRing()
+                schedulePressFx()
                 return true
             }
             MotionEvent.ACTION_MOVE -> {
@@ -151,6 +155,7 @@ class SwipeKeepAlive(
                     // 水平手势：阻止父 ScrollView 抢事件，持续消费直到弹菜单。
                     v.parent?.requestDisallowInterceptTouchEvent(true)
                     if (!swiped && adx > swipeSlop) {
+                        cancelPressFx()
                         stopRing()
                         armed = false
                         swiped = true
@@ -164,6 +169,7 @@ class SwipeKeepAlive(
                     // 等下一个 MOVE 才可能拦截；真机 MOVE 密集没问题，但系统合并
                     // MOVE 时（如注入事件/低帧率）就可能一个 MOVE 都等不到，
                     // 表现为「列表滑不动」。接管后每次 MOVE 都精确生效。
+                    cancelPressFx()
                     stopRing()
                     armed = false
                     val sv = findScrollView()
@@ -182,6 +188,7 @@ class SwipeKeepAlive(
                 return true
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                cancelPressFx()
                 Anim.pressUp(view)
                 // 滚动中松手：把「按下点 → 抬起点」的最后一段也滚到位，避免
                 // 系统合并 MOVE 时丢掉最后一小截（表现为滑到一半就停住）。
@@ -219,6 +226,29 @@ class SwipeKeepAlive(
             }
         }
         return false
+    }
+
+    /**
+     * 按住满 1 秒后才出效果：按下瞬间只记状态，不画任何东西。
+     *
+     * 这样「点一下勾选」和「快速上滑列表」都不会闪过光圈；
+     * 只有真正想长按保活的人（手指一直按着）才看得到绕圈提示。
+     */
+    private fun schedulePressFx() {
+        cancelPressFx()
+        val r = Runnable {
+            pressFx = null
+            if (!armed || scrolling || swiped || consumed) return@Runnable
+            Anim.pressDown(view)
+            startRing()
+        }
+        pressFx = r
+        view.postDelayed(r, pressDelayMs)
+    }
+
+    private fun cancelPressFx() {
+        pressFx?.let { view.removeCallbacks(it) }
+        pressFx = null
     }
 
     /**
@@ -269,6 +299,7 @@ class SwipeKeepAlive(
     }
 
     fun cancel() {
+        cancelPressFx()
         val a = animator
         animator = null
         try { a?.cancel() } catch (_: Throwable) {}
@@ -299,16 +330,35 @@ class SwipeKeepAlive(
         var progress: Float = 0f
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = 5f
+            strokeWidth = 6f
             color = Color.parseColor("#00E5FF")
             strokeCap = Paint.Cap.ROUND
         }
         private val tailPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = 3f
-            color = Color.parseColor("#1E88E5")
+            strokeWidth = 4f
+            color = Color.parseColor("#40C4FF")
             strokeCap = Paint.Cap.ROUND
-            alpha = 150
+            alpha = 190
+        }
+        /** 光晕两层（宽 → 中）：不依赖 BlurMaskFilter，硬件加速下也一定画得出来。 */
+        private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 15f
+            color = Color.parseColor("#3300E5FF")
+            strokeCap = Paint.Cap.ROUND
+        }
+        private val midPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 9f
+            color = Color.parseColor("#6600E5FF")
+            strokeCap = Paint.Cap.ROUND
+        }
+        /** 极淡的完整轨道：一眼能看出"这里正在绕圈"，但不抢文字。 */
+        private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 4f
+            color = Color.parseColor("#2600E5FF")
         }
 
         override fun draw(canvas: Canvas) {
@@ -319,14 +369,18 @@ class SwipeKeepAlive(
             val rect = RectF(3f, 3f, w - 3f, h - 3f)
             val radius = 14f
             val path = Path().apply { addRoundRect(rect, radius, radius, Path.Direction.CW) }
+            // 整圈淡轨道：让"正在长按"这件事更醒目。
+            canvas.drawPath(path, trackPaint)
             val pm = PathMeasure(path, false)
             val len = pm.length
             val end = len * progress
             // 拖尾一小段，形成「光线绕行」观感
-            val tailStart = (end - len * 0.18f).coerceAtLeast(0f)
+            val tailStart = (end - len * 0.22f).coerceAtLeast(0f)
             if (end > tailStart) {
                 val tail = Path()
                 pm.getSegment(tailStart, end, tail, true)
+                canvas.drawPath(tail, glowPaint)
+                canvas.drawPath(tail, midPaint)
                 canvas.drawPath(tail, tailPaint)
             }
             val head = Path()
