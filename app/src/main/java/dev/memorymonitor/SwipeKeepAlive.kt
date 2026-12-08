@@ -117,8 +117,12 @@ class SwipeKeepAlive(
         if (!enabled) return false
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                downX = event.x
-                downY = event.y
+                // 一律用屏幕绝对坐标 rawX/rawY。关键点：这一行本身就在 ScrollView
+                // 里滚动，若用相对坐标 event.y，行滚动会后移改变 event.y，形成
+                // 「滚动→event.y变→滚动量被抵消」的反馈循环，表现为滑动发粘、
+                // 跟不上手指（滑动慢）。raw 坐标不受行滚动影响，恒等跟手。
+                downX = event.rawX
+                downY = event.rawY
                 armed = false
                 consumed = false
                 swiped = false
@@ -140,22 +144,26 @@ class SwipeKeepAlive(
                 return true
             }
             MotionEvent.ACTION_MOVE -> {
-                val dx = event.x - downX
-                val dy = event.y - downY
+                val dx = event.rawX - downX
+                val dy = event.rawY - downY
                 val adx = abs(dx)
                 val ady = abs(dy)
                 // 已判定为纵向滚动：由本类直接驱动祖先 ScrollView。
                 if (scrolling) {
                     // 绝对定位滚动：只依赖「当前点 − 按下点」，即使中间 MOVE 被系统
                     // 合并、丢帧，滚动量也永远正确，不会跳动或累加错位。
-                    scrollRef?.scrollTo(0, (scrollTop0 + (downY - event.y)).toInt())
+                    scrollRef?.scrollTo(0, (scrollTop0 + (downY - event.rawY)).toInt())
                     return true
                 }
-                if (!armed) {
+                if (swiped) {
                     // 侧滑已成立：继续把位移交给外部，让这一行跟着手指走。
-                    if (swiped) onSwipeDrag?.invoke(dx)
-                    return swiped || consumed
+                    onSwipeDrag?.invoke(dx)
+                    return true
                 }
+                // 关键修复：这里不再因 armed=false 就提前吞掉事件。按住满 1.1 秒
+                // 触发长按保活后 armed 变 false、consumed 变 true；若此时直接返回，
+                // 用户接着滑动列表就会「滑不动/发粘」。armed=false 只表示长按已结束，
+                // 不代表手势结束——方向判定照常进行，纵向仍可接管滚动。
                 if (adx > lockSlop || ady > lockSlop) dragged = true
                 // 方向判定（拖影/误判的关键）：
                 //  - 两轴都超过 12dp 之前不锁定，斜着拖时先等方向明确；
@@ -198,7 +206,7 @@ class SwipeKeepAlive(
                         scrollRef = sv
                         scrollTop0 = sv.scrollY
                         scrolling = true
-                        sv.scrollTo(0, (scrollTop0 + (downY - event.y)).toInt())
+                        sv.scrollTo(0, (scrollTop0 + (downY - event.rawY)).toInt())
                     } else {
                         // 没有可滚动祖先：把事件交还父容器，保持原有滚动行为。
                         v.parent?.requestDisallowInterceptTouchEvent(false)
@@ -210,11 +218,12 @@ class SwipeKeepAlive(
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 cancelPressFx()
-                Anim.pressUp(view)
+                // 列表行不用 alpha 按压反馈（按压反馈只有 ring 光圈），这里不再
+                // 启动 alpha 补间——避免任何可能残留的半透明动画。
                 // 滚动中松手：把「按下点 → 抬起点」的最后一段也滚到位，避免
                 // 系统合并 MOVE 时丢掉最后一小截（表现为滑到一半就停住）。
                 if (scrolling && event.actionMasked == MotionEvent.ACTION_UP) {
-                    scrollRef?.scrollTo(0, (scrollTop0 + (downY - event.y)).toInt())
+                    scrollRef?.scrollTo(0, (scrollTop0 + (downY - event.rawY)).toInt())
                 }
                 val wasScrolling = scrolling
                 scrolling = false
@@ -224,8 +233,8 @@ class SwipeKeepAlive(
                 // 轻点判定用「DOWN 与抬起点」的位移，而不只看 MOVE 里累积的 dragged：
                 // 父 ScrollView 抢事件后行可能收不到 MOVE，只有 DOWN + UP，
                 // 那时若只信 dragged 会把一次拖动误判成点击（误切换勾选）。
-                val upDx = abs(event.x - downX)
-                val upDy = abs(event.y - downY)
+                val upDx = abs(event.rawX - downX)
+                val upDy = abs(event.rawY - downY)
                 // 已经出现过按压动效（按住 ≥1 秒）再松手，不算轻点：否则会长按
                 // 亮起光圈、松手却顺手把这一行勾选状态切了，判定很别扭。
                 val wasTap = event.actionMasked == MotionEvent.ACTION_UP &&
@@ -268,7 +277,11 @@ class SwipeKeepAlive(
             pressFx = null
             if (!armed || scrolling || swiped || consumed) return@Runnable
             pressShown = true
-            Anim.pressDown(view)
+            // 只启动青色绕圈光圈作为长按反馈，绝不再把整行 alpha 变暗：
+            // 半透明的行在滚动时会透出背景、且视觉上滞后于手指，正是"拖影"。
+            // 光圈是 foreground drawable，滚动时随行一起走且 stopRing 立即清零，
+            // 不会留下任何半透明残块。
+            view.animate().cancel()
             startRing()
         }
         pressFx = r
@@ -332,7 +345,6 @@ class SwipeKeepAlive(
                     consumed = true
                     ring.progress = 0f
                     view.invalidateDrawable(ring)
-                    Anim.pressUp(view)
                     if (t != null) onFired?.invoke(t)
                 }
             })
@@ -366,7 +378,8 @@ class SwipeKeepAlive(
         scrollRef = null
         ring.progress = 0f
         view.invalidateDrawable(ring)
-        Anim.pressUp(view)
+        view.alpha = 1f
+        view.isPressed = false
     }
 
     /** 向上找最近的 ScrollView 祖先（列表容器），用于纵向手势时接管滚动。 */
