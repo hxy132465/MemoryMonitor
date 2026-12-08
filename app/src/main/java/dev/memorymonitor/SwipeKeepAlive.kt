@@ -48,11 +48,17 @@ class SwipeKeepAlive(
     private var consumed = false       // 本轮已触发保活，松手前吞掉事件避免误点
     private var swiped = false         // 本轮已判定为侧滑，松手前吞掉事件避免误触勾选
     private var enabled = true         // 该项是否可保活（有包名且非本应用）
+    private var dirLocked = false      // 本次手势方向是否已锁定（避免横跳）
+    private var horizontal = false     // 锁定方向：true=水平(侧滑)，false=纵向(滚动)
+    private var dragged = false        // 本次手势位移是否已超过轻点阈值
+    private var scrolling = false      // 本次手势已被判定为「滚动列表」，由本类驱动
+    private var scrollRef: android.widget.ScrollView? = null
+    private var scrollTop0 = 0         // 手势开始时的 scrollY
 
-    /** 手指纵向移动超过该像素视为滚动列表，取消长按。 */
-    private val moveSlop = (view.resources.displayMetrics.density * 12).toInt()
-    /** 横向移动超过该像素、且明显大于纵向位移，视为侧滑弹出选项菜单。 */
-    private val swipeSlop = (view.resources.displayMetrics.density * 22).toInt()
+    /** 判定方向锁定的最小位移：超过它才决定这次是横滑还是竖滚。 */
+    private val lockSlop = (view.resources.displayMetrics.density * 8).toInt()
+    /** 水平手势下，横向位移超过该像素即触发侧滑弹出选项菜单。 */
+    private val swipeSlop = (view.resources.displayMetrics.density * 16).toInt()
 
     /** 绕圈走满（长按）后通知外部直接保活（在 UI 线程）。 */
     var onFired: ((KeepTarget) -> Unit)? = null
@@ -70,8 +76,11 @@ class SwipeKeepAlive(
     fun bind(canKeepAlive: Boolean) {
         enabled = canKeepAlive
         cancel()
+        dragged = false
         consumed = false
         swiped = false
+        dirLocked = false
+        horizontal = false
         // 关键：列表复用时必须复位 scale，否则 keepAliveBurst 的弹跳动画中途被打断后
         // scaleX/scaleY 会停在非 1 的值，把 TextView 的字纵向压扁（"清理按钮压字"根因）。
         view.scaleX = 1f
@@ -100,8 +109,16 @@ class SwipeKeepAlive(
                 armed = false
                 consumed = false
                 swiped = false
+                dirLocked = false
+                horizontal = false
+                dragged = false
+                scrolling = false
+                scrollRef = null
                 // 按在复选框/展开箭头上：交还给它们，点击照常，不做长按/侧滑。
                 if (overClickableChild(event.x, event.y)) return false
+                // 关键：DOWN 时就阻止父 ScrollView 拦截，否则纵向/横向拖动一开始
+                // 就被父容器抢走，行收不到后续 MOVE，侧滑/长按都失效。
+                v.parent?.requestDisallowInterceptTouchEvent(true)
                 // 按下：立即反馈 + 开始绕圈。吞掉 DOWN 才能收到 MOVE 判定方向。
                 Anim.pressDown(view)
                 armed = true
@@ -109,63 +126,125 @@ class SwipeKeepAlive(
                 return true
             }
             MotionEvent.ACTION_MOVE -> {
-                if (armed) {
-                    val dx = event.x - downX
-                    val dy = event.y - downY
-                    val adx = abs(dx)
-                    val ady = abs(dy)
-                    if (adx > swipeSlop && adx > ady * 1.4f) {
-                        // 横向为主 = 侧滑：取消绕圈，弹出选项菜单，吞掉后续事件避免误触勾选。
-                        cancel()
-                        swiped = true
-                        val t = target()
-                        if (t != null) onSwipe?.invoke(t)
-                        return true
-                    }
-                    if (ady > moveSlop) {
-                        // 纵向为主 = 想滚动列表，取消长按并交还父容器，滚动不受影响。
-                        cancel()
-                        v.parent?.requestDisallowInterceptTouchEvent(false)
-                        return false
-                    }
+                val dx = event.x - downX
+                val dy = event.y - downY
+                val adx = abs(dx)
+                val ady = abs(dy)
+                // 已判定为纵向滚动：由本类直接驱动祖先 ScrollView。
+                if (scrolling) {
+                    // 绝对定位滚动：只依赖「当前点 − 按下点」，即使中间 MOVE 被系统
+                    // 合并、丢帧，滚动量也永远正确，不会跳动或累加错位。
+                    scrollRef?.scrollTo(0, (scrollTop0 + (downY - event.y)).toInt())
+                    return true
                 }
-                return armed
+                if (!armed) {
+                    return swiped || consumed
+                }
+                if (adx > lockSlop || ady > lockSlop) dragged = true
+                // 方向锁定：手指还没明确方向前不中断；一旦某一轴明显占主导，
+                // 锁定本次手势类型，之后不再反复横跳（避免纵向抖动抢先取消侧滑）。
+                if (!dirLocked && dragged) {
+                    dirLocked = true
+                    horizontal = adx > ady
+                }
+                if (dirLocked && horizontal) {
+                    // 水平手势：阻止父 ScrollView 抢事件，持续消费直到弹菜单。
+                    v.parent?.requestDisallowInterceptTouchEvent(true)
+                    if (!swiped && adx > swipeSlop) {
+                        stopRing()
+                        armed = false
+                        swiped = true
+                        target()?.let { onSwipe?.invoke(it) }
+                    }
+                    return true
+                }
+                if (dirLocked && !horizontal) {
+                    // 纵向手势 = 想滚动列表：取消长按，改由本类接管祖先 ScrollView 的
+                    // 滚动。不交还父容器，是因为行已经消费了 DOWN，父 ScrollView 只能
+                    // 等下一个 MOVE 才可能拦截；真机 MOVE 密集没问题，但系统合并
+                    // MOVE 时（如注入事件/低帧率）就可能一个 MOVE 都等不到，
+                    // 表现为「列表滑不动」。接管后每次 MOVE 都精确生效。
+                    stopRing()
+                    armed = false
+                    val sv = findScrollView()
+                    if (sv != null) {
+                        scrollRef = sv
+                        scrollTop0 = sv.scrollY
+                        scrolling = true
+                        sv.scrollTo(0, (scrollTop0 + (downY - event.y)).toInt())
+                    } else {
+                        // 没有可滚动祖先：把事件交还父容器，保持原有滚动行为。
+                        v.parent?.requestDisallowInterceptTouchEvent(false)
+                    }
+                    return sv != null
+                }
+                // 方向未定：继续消费，让绕圈继续走（手指微抖不影响长按）。
+                return true
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                Anim.pressUp(view)   // 松手弹回（无论是否触发）
-                if (swiped) {
-                    // 侧滑已弹出菜单：吞掉 UP，避免触发 onClick 的勾选切换。
-                    swiped = false
-                    return true
+                Anim.pressUp(view)
+                // 滚动中松手：把「按下点 → 抬起点」的最后一段也滚到位，避免
+                // 系统合并 MOVE 时丢掉最后一小截（表现为滑到一半就停住）。
+                if (scrolling && event.actionMasked == MotionEvent.ACTION_UP) {
+                    scrollRef?.scrollTo(0, (scrollTop0 + (downY - event.y)).toInt())
                 }
-                if (armed || consumed) {
-                    // 未走满一圈就松手 = 放弃；走满的已在动画结束回调里触发。
-                    cancel()
-                    consumed = false
-                    return true
-                }
-                if (event.actionMasked == MotionEvent.ACTION_UP &&
-                    !overClickableChild(event.x, event.y)) {
+                val wasScrolling = scrolling
+                scrolling = false
+                scrollRef = null
+                val wasSwiped = swiped
+                val wasConsumed = consumed
+                // 轻点判定用「DOWN 与抬起点」的位移，而不只看 MOVE 里累积的 dragged：
+                // 父 ScrollView 抢事件后行可能收不到 MOVE，只有 DOWN + UP，
+                // 那时若只信 dragged 会把一次拖动误判成点击（误切换勾选）。
+                val upDx = abs(event.x - downX)
+                val upDy = abs(event.y - downY)
+                val wasTap = event.actionMasked == MotionEvent.ACTION_UP &&
+                        !dragged && upDx <= lockSlop && upDy <= lockSlop &&
+                        !overClickableChild(event.x, event.y)
+                // 注意：stopRing() 只停动画，不碰 armed/consumed，避免把状态提前清掉。
+                stopRing()
+                armed = false
+                swiped = false
+                consumed = false
+                if (wasScrolling) return true          // 滚动列表后松手，不算点击
+                if (wasSwiped) return true            // 侧滑已弹菜单，吞掉避免误触勾选
+                if (wasConsumed) return true          // 长按已触发保活，吞掉避免重复
+                if (wasTap) {
+                    // 轻点：交给调用方切换勾选（因为 DOWN 已被本监听器消费，
+                    // 行的 OnClickListener 永远不会被触发，必须在这里回调）。
                     onPress?.invoke()
+                    return true
                 }
-                return false
+                return true
             }
         }
         return false
     }
 
+    /**
+     * 启动绕圈动画。
+     *
+     * 关键：这里绝不能调用 cancel()——cancel() 会把 armed 置回 false，
+     * 导致紧随其后的 ACTION_MOVE 全部走不进判定分支（方向锁永远锁不上，
+     * 侧滑因此"完全没反应"）。只重置动画本身。
+     */
     private fun startRing() {
-        cancel()
-        animator = ValueAnimator.ofFloat(0f, 1f).apply {
+        stopRing()
+        ring.progress = 0f
+        view.invalidateDrawable(ring)
+        val a = ValueAnimator.ofFloat(0f, 1f).apply {
             duration = 1100L
             interpolator = LinearInterpolator()
-            addUpdateListener { a ->
-                ring.progress = a.animatedValue as Float
+            addUpdateListener { anim ->
+                ring.progress = anim.animatedValue as Float
                 view.invalidateDrawable(ring)
             }
             // 首尾相连即触发保活，不必等松手。
             addListener(object : android.animation.AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: android.animation.Animator) {
+                    // 手动停止（stopRing）时 animator 已被置空，不能误触发保活。
+                    if (animator !== animation) return
+                    animator = null
                     val t = target()
                     armed = false
                     consumed = true
@@ -177,15 +256,42 @@ class SwipeKeepAlive(
             })
             start()
         }
+        animator = a
+    }
+
+    /** 只停动画，不动 armed / consumed / swiped 这些手势状态。 */
+    private fun stopRing() {
+        val a = animator
+        animator = null
+        try { a?.cancel() } catch (_: Throwable) {}
+        ring.progress = 0f
+        view.invalidateDrawable(ring)
     }
 
     fun cancel() {
-        animator?.cancel()
+        val a = animator
         animator = null
+        try { a?.cancel() } catch (_: Throwable) {}
         armed = false
+        consumed = false
+        swiped = false
+        dragged = false
+        dirLocked = false
+        horizontal = false
         ring.progress = 0f
         view.invalidateDrawable(ring)
         Anim.pressUp(view)
+    }
+
+    /** 向上找最近的 ScrollView 祖先（列表容器），用于纵向手势时接管滚动。 */
+    private fun findScrollView(): android.widget.ScrollView? {
+        var p: android.view.ViewParent? = view.parent
+        var guard = 0
+        while (p != null && guard++ < 12) {
+            if (p is android.widget.ScrollView) return p
+            p = p.parent
+        }
+        return null
     }
 
     /** 沿圆角矩形边框顺时针行进的光线；progress 0→1 对应绕满一圈。 */

@@ -252,6 +252,11 @@ class FloatingWindow(
                 params.y = clampY(prefs.posY)
             }
         }
+        // 统一兜底：无论来自预设、记忆位置还是展开后重新贴边，都再过一遍
+        // 屏幕范围限制，确保窗口始终完整可见、不压状态栏。
+        val safe = clampWindowPos(params.x, params.y)
+        params.x = safe[0]
+        params.y = safe[1]
         try { wm.updateViewLayout(root, params) } catch (_: Exception) {}
     }
 
@@ -656,8 +661,10 @@ class FloatingWindow(
             setBackgroundColor(Color.parseColor("#2B2B2B"))
         }
         cleanPanel = panel
-        // 面板区域消费触摸，避免勾选/滚动时误触到 root 的拖动/收起逻辑。
-        panel.setOnTouchListener { _, _ -> true }
+        // 注意：绝不能给 panel 设 setOnTouchListener 返回 true —— 那会让整个清理面板
+        // （列表行、全选/刷新、勾选）收不到任何触摸，侧滑/长按/勾选全部失效。
+        // 防误触 root 拖动/收起由 panel 作为独立 ViewGroup 天然隔离（子 View 消费事件后
+        // 不会冒泡到 root），无需额外拦截。
 
         tvCleanStatus = TextView(context).apply {
             setTextColor(Color.parseColor("#B0BEC5"))
@@ -749,6 +756,26 @@ class FloatingWindow(
         }
     }
 
+    /**
+     * 悬浮窗位置限制：把窗口左上角夹紧在屏幕可视范围内。
+     *
+     * 规则（悬浮窗带 FLAG_LAYOUT_NO_LIMITS，不加限制就能被拖到屏幕外找不回来）：
+     * - 水平：0 ≤ x ≤ 屏宽 − 窗宽，左右都不许出界；
+     * - 垂直：顶部至少留出状态栏高度，不遮挡时间/信号；底部不越过屏幕下沿；
+     * - 窗口本身比可用高度还高时（展开清理列表），贴顶显示而不是悬空。
+     */
+    private fun clampWindowPos(x: Int, y: Int): IntArray {
+        val dm = context.resources.displayMetrics
+        val sw = dm.widthPixels
+        val sh = dm.heightPixels
+        val w = root?.width?.takeIf { it > 0 } ?: dp(150)
+        val h = root?.height?.takeIf { it > 0 } ?: dp(70)
+        val topLimit = dp(48)
+        val maxX = (sw - w).coerceAtLeast(0)
+        val maxY = (sh - h).coerceAtLeast(topLimit)
+        return intArrayOf(x.coerceIn(0, maxX), y.coerceIn(topLimit, maxY))
+    }
+
     private fun attachTouch(view: View) {
         var downX = 0f
         var downY = 0f
@@ -780,14 +807,36 @@ class FloatingWindow(
                         moved = true
                     }
                     if (moved) {
-                        params.x = initX + dx.toInt()
-                        params.y = initY + dy.toInt()
+                        // 位置限制：拖动过程中实时夹紧，窗口永远不会被拖出屏幕，
+                        // 也不会盖住状态栏（顶部至少留出 statusBar 高度的空隙）。
+                        val p = clampWindowPos(initX + dx.toInt(), initY + dy.toInt())
+                        params.x = p[0]
+                        params.y = p[1]
                         try { wm.updateViewLayout(v, params) } catch (_: Exception) {}
                     }
                     true
                 }
 
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    // 松手时按「按下点 → 抬起点」的总位移重算一次再夹紧：
+                    // 系统会合并 MOVE，最后一个 MOVE 往往不是抬起点，只信 params
+                    // 会丢掉最后一小段位移（表现为拖不到位）。同时再夹一次边界，
+                    // 保证窗口完整留在屏幕内、不压状态栏。
+                    if (moved) {
+                        val tx = initX + (event.rawX - downX).toInt()
+                        val ty = initY + (event.rawY - downY).toInt()
+                        val p = clampWindowPos(tx, ty)
+                        params.x = p[0]
+                        params.y = p[1]
+                        try { wm.updateViewLayout(v, params) } catch (_: Exception) {}
+                    } else {
+                        val p = clampWindowPos(params.x, params.y)
+                        if (p[0] != params.x || p[1] != params.y) {
+                            params.x = p[0]
+                            params.y = p[1]
+                            try { wm.updateViewLayout(v, params) } catch (_: Exception) {}
+                        }
+                    }
                     if (!moved && event.actionMasked == MotionEvent.ACTION_UP) {
                         toggleExpand()
                     }
@@ -906,11 +955,16 @@ class FloatingWindow(
         var keepPkg: String? = null
         var keepLabel: String = ""
         var lastKept: Boolean? = null   // 保活状态翻转检测，用于一次性动效
+        /** 轻点整行时执行（切换勾选）。由 renderRows 按当前 key 注入。 */
+        var onTap: (() -> Unit)? = null
         val swipe: SwipeKeepAlive = SwipeKeepAlive(root) {
             keepPkg?.let { SwipeKeepAlive.KeepTarget(it, keepLabel) }
         }.also { sk ->
             sk.onFired = { t -> keepAliveBySwipe(t.pkg, t.label) }   // 长按：直接保活
             sk.onSwipe = { t -> showKeepMenu(t.pkg) }                 // 侧滑：弹出选项菜单
+            // 轻点：切换勾选。SwipeKeepAlive 在 DOWN 时消费了事件，行的
+            // OnClickListener 不会被触发，所以必须由这里回调，否则勾选永远点不动。
+            sk.onPress = { onTap?.invoke() }
             // 按压反馈已由 SwipeKeepAlive 在 ACTION_DOWN/UP 内部处理
         }
         val check = CheckBox(ctx).apply {
@@ -996,7 +1050,7 @@ class FloatingWindow(
             h.memLine.text = "总 ${MemoryReader.formatKb(p.totalKb)}\n独 ${mem(p, p.breakdown.privateKb)} · 享 ${mem(p, p.breakdown.sharedPssKb)}"
             val isExpanded = expandedKeys.contains(k)
             h.expand.text = if (isExpanded) "▾" else "▸"
-            h.root.setOnClickListener {
+            h.onTap = {
                 val checked = !(selection[k] != false)
                 selection[k] = checked
                 h.check.isChecked = checked
