@@ -112,6 +112,9 @@ object Anim {
      * 字在纵向压扁，正是"清理按钮把字压扁"的根因。alpha 不改变字形，反馈同样明确。
      */
     fun pressDown(view: View) {
+        // 先取消上一次还没跑完的透明度动画：列表行会被复用，旧动画若继续，
+        // 会把刚绑定上来的另一行也压暗，看起来就是一块跟着走的残影。
+        view.animate().cancel()
         // 先置 pressed，让水波纹（foreground）立刻从按下点扩散；
         // 这一步与动画缩放设置无关，即使系统关了动画也看得到光圈。
         view.isPressed = true
@@ -122,6 +125,7 @@ object Anim {
 
     /** 松手：恢复不透明，水波纹自行淡出。 */
     fun pressUp(view: View) {
+        view.animate().cancel()
         view.isPressed = false
         if (!enabled(view.context)) return
         view.animate().alpha(1f)

@@ -55,6 +55,7 @@ class SwipeKeepAlive(
     private var scrollRef: android.widget.ScrollView? = null
     private var scrollTop0 = 0         // 手势开始时的 scrollY
     private var pressFx: Runnable? = null   // 延迟出效果的计时任务（1 秒空档）
+    private var pressShown = false          // 本轮按压动效是否已经出现（出现后松手不算轻点）
 
     /** 按下后多久才出现按压动效：这段空档内轻点/滑走都不会有光圈。 */
     private val pressDelayMs = 1000L
@@ -87,6 +88,11 @@ class SwipeKeepAlive(
         horizontal = false
         // 关键：列表复用时必须复位 scale，否则 keepAliveBurst 的弹跳动画中途被打断后
         // scaleX/scaleY 会停在非 1 的值，把 TextView 的字纵向压扁（"清理按钮压字"根因）。
+        // 同时取消可能还在跑的 alpha 动画：行被复用来显示另一个应用时，旧动画
+        // 会继续把新内容压到 0.72 透明度，看起来就是"有个残影"。
+        view.animate().cancel()
+        view.isPressed = false
+        pressShown = false
         view.scaleX = 1f
         view.scaleY = 1f
         view.alpha = 1f
@@ -118,6 +124,7 @@ class SwipeKeepAlive(
                 dragged = false
                 scrolling = false
                 scrollRef = null
+                pressShown = false
                 // 按在复选框/展开箭头上：交还给它们，点击照常，不做长按/侧滑。
                 if (overClickableChild(event.x, event.y)) return false
                 // 关键：DOWN 时就阻止父 ScrollView 拦截，否则纵向/横向拖动一开始
@@ -145,18 +152,25 @@ class SwipeKeepAlive(
                     return swiped || consumed
                 }
                 if (adx > lockSlop || ady > lockSlop) dragged = true
-                // 方向锁定：手指还没明确方向前不中断；一旦某一轴明显占主导，
-                // 锁定本次手势类型，之后不再反复横跳（避免纵向抖动抢先取消侧滑）。
-                if (!dirLocked && dragged) {
-                    dirLocked = true
-                    horizontal = adx > ady
+                // 方向判定（拖影/误判的关键）：
+                //  - 两轴都超过 12dp 之前不锁定，斜着拖时先等方向明确；
+                //  - 某一轴比另一轴大 25% 以上才锁定，避免手指抖一下就横跳；
+                //  - 横向还要走到 16dp 才弹菜单，纵向只要明确向下就立刻滚动。
+                if (!dirLocked) {
+                    val lockAt = lockSlop * 1.5f
+                    if (adx > lockAt && adx > ady * 1.25f) {
+                        dirLocked = true
+                        horizontal = true
+                    } else if (ady > lockAt && ady > adx * 1.25f) {
+                        dirLocked = true
+                        horizontal = false
+                    }
                 }
                 if (dirLocked && horizontal) {
                     // 水平手势：阻止父 ScrollView 抢事件，持续消费直到弹菜单。
                     v.parent?.requestDisallowInterceptTouchEvent(true)
                     if (!swiped && adx > swipeSlop) {
-                        cancelPressFx()
-                        stopRing()
+                        releasePress()
                         armed = false
                         swiped = true
                         target()?.let { onSwipe?.invoke(it) }
@@ -169,8 +183,7 @@ class SwipeKeepAlive(
                     // 等下一个 MOVE 才可能拦截；真机 MOVE 密集没问题，但系统合并
                     // MOVE 时（如注入事件/低帧率）就可能一个 MOVE 都等不到，
                     // 表现为「列表滑不动」。接管后每次 MOVE 都精确生效。
-                    cancelPressFx()
-                    stopRing()
+                    releasePress()
                     armed = false
                     val sv = findScrollView()
                     if (sv != null) {
@@ -205,14 +218,17 @@ class SwipeKeepAlive(
                 // 那时若只信 dragged 会把一次拖动误判成点击（误切换勾选）。
                 val upDx = abs(event.x - downX)
                 val upDy = abs(event.y - downY)
+                // 已经出现过按压动效（按住 ≥1 秒）再松手，不算轻点：否则会长按
+                // 亮起光圈、松手却顺手把这一行勾选状态切了，判定很别扭。
                 val wasTap = event.actionMasked == MotionEvent.ACTION_UP &&
-                        !dragged && upDx <= lockSlop && upDy <= lockSlop &&
+                        !dragged && !pressShown && upDx <= lockSlop && upDy <= lockSlop &&
                         !overClickableChild(event.x, event.y)
                 // 注意：stopRing() 只停动画，不碰 armed/consumed，避免把状态提前清掉。
                 stopRing()
                 armed = false
                 swiped = false
                 consumed = false
+                pressShown = false
                 if (wasScrolling) return true          // 滚动列表后松手，不算点击
                 if (wasSwiped) return true            // 侧滑已弹菜单，吞掉避免误触勾选
                 if (wasConsumed) return true          // 长按已触发保活，吞掉避免重复
@@ -239,6 +255,7 @@ class SwipeKeepAlive(
         val r = Runnable {
             pressFx = null
             if (!armed || scrolling || swiped || consumed) return@Runnable
+            pressShown = true
             Anim.pressDown(view)
             startRing()
         }
@@ -249,6 +266,20 @@ class SwipeKeepAlive(
     private fun cancelPressFx() {
         pressFx?.let { view.removeCallbacks(it) }
         pressFx = null
+    }
+
+    /**
+     * 立即收掉按压态（变暗 + 光圈 + 计时）。
+     *
+     * 「按住再滑动有拖影」的根因就在这里：以前只停动画、不复位 alpha 和 pressed，
+     * 被按住的那一行会一直停在 0.72 透明度，跟着列表一起滚，看起来就是一块
+     * 跟着手指走的残影。一旦判定为滚动/侧滑，必须马上恢复原样。
+     */
+    private fun releasePress() {
+        cancelPressFx()
+        stopRing()
+        pressShown = false
+        Anim.pressUp(view)
     }
 
     /**
@@ -309,6 +340,9 @@ class SwipeKeepAlive(
         dragged = false
         dirLocked = false
         horizontal = false
+        pressShown = false
+        scrolling = false
+        scrollRef = null
         ring.progress = 0f
         view.invalidateDrawable(ring)
         Anim.pressUp(view)
