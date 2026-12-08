@@ -281,17 +281,26 @@ class SwipeKeepAlive(
     }
 
     /**
-     * 立即收掉按压态（变暗 + 光圈 + 计时）。
+     * 瞬时复位按压态（透明度 + pressed + 光圈 + 计时），不走补间动画。
      *
-     * 「按住再滑动有拖影」的根因就在这里：以前只停动画、不复位 alpha 和 pressed，
-     * 被按住的那一行会一直停在 0.72 透明度，跟着列表一起滚，看起来就是一块
-     * 跟着手指走的残影。一旦判定为滚动/侧滑，必须马上恢复原样。
+     * 「按住再滑动有拖影」的根因：按住满 1 秒后 pressDown 已把行变暗到 0.72。
+     * 判定滚动/侧滑时若走 Anim.pressUp 的 120ms 渐变，这期间半透明的行会跟着
+     * 列表一起移动，看起来就是一块拖影。所以滑动路径上必须瞬时复原，不能渐变。
+     *
+     * 注意：这里手动改 isPressed 是安全的——本类消费了全部事件，行的点击由
+     * onPress 回调处理，不依赖 View 的 performClick。
      */
+    private fun resetPressInstant() {
+        view.animate().cancel()
+        view.isPressed = false
+        view.alpha = 1f
+    }
+
     private fun releasePress() {
         cancelPressFx()
         stopRing()
         pressShown = false
-        Anim.pressUp(view)
+        resetPressInstant()
     }
 
     /**
