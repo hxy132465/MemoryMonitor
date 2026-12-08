@@ -1110,6 +1110,9 @@ class FloatingWindow(
         // 重建列表时把所有"露出选项"的行复位，避免复用后停在一半的位置。
         openReveal?.closeNow()
         openReveal = null
+        // 列表本身是 ScrollView，可完整滚动。旧的 30 项硬截断会在真机上
+        // （候选常超过 30）砍掉第 31 项之后的所有进程 = 用户说的"有的扫不到"。
+        // 上限提到 500 仅作极端兜底，正常机型不会触发。
         val shown = cleanItems.take(MAX_CLEAN_ROWS)
         shown.forEachIndexed { idx, p ->
             val h = if (idx < cleanRows.size) cleanRows[idx] else CleanRow(context).also { cleanRows.add(it) }
@@ -1364,6 +1367,6 @@ class FloatingWindow(
     companion object {
         private val COLOR_OK = Color.parseColor("#66BB6A")
         private val COLOR_HIGH = Color.parseColor("#EF5350")
-        private const val MAX_CLEAN_ROWS = 30
+        private const val MAX_CLEAN_ROWS = 500
     }
 }
