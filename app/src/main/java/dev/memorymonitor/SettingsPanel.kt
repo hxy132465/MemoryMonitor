@@ -36,6 +36,9 @@ class SettingsPanel(
     // 保活时长选项：0=不定时，其余为分钟
     private val kaValues = intArrayOf(5, 10, 15, 30, 60, 120, 0)
     private val kaLabels = arrayOf("5 分钟", "10 分钟", "15 分钟", "30 分钟", "1 小时", "2 小时", "不定时")
+    // 清理列表显示上限：0=不限
+    private val cleanLimitValues = intArrayOf(30, 50, 100, 200, 500, 0)
+    private val cleanLimitLabels = arrayOf("30 项", "50 项", "100 项", "200 项", "500 项", "不限制")
 
     private lateinit var btnInterval: Button
     private lateinit var btnKeepAliveDefault: Button
@@ -49,6 +52,11 @@ class SettingsPanel(
     private lateinit var cbDefaultExpanded: CheckBox
     private lateinit var cbFixed: CheckBox
     private lateinit var cbBoot: CheckBox
+    private lateinit var btnCleanLimit: Button
+    private lateinit var cbCleanFg: CheckBox
+    private lateinit var cbCleanCritical: CheckBox
+    private lateinit var cbCleanNoPkg: CheckBox
+    private lateinit var cbCleanSystem: CheckBox
 
     init {
         orientation = VERTICAL
@@ -146,9 +154,47 @@ class SettingsPanel(
         addView(btnKeepAliveApps, LP())
         bottomMargin(btnKeepAliveApps, small = true)
 
+        addView(groupLabel("清理过滤"))
+        addView(sectionLabel("清理列表最多显示多少项"))
+        btnCleanLimit = choiceButton(cleanLimitLabels) { pos, label ->
+            prefs.cleanMaxRows = cleanLimitValues[pos]
+            btnCleanLimit.text = label
+            onChange()
+        }
+        addView(btnCleanLimit, LP())
+        bottomMargin(btnCleanLimit, small = true)
+
+        addView(sectionLabel("哪些进程列入清理候选（改动后下次展开生效）"))
+        cbCleanFg = checkBox("包含前台应用（默认不含，避免误停正在用的应用）") {
+            prefs.cleanIncludeForeground = it
+            onFilterChanged()
+        }
+        addView(cbCleanFg)
+        cbCleanCritical = checkBox("包含关键组件（SystemUI / 桌面 / 电话等，危险）") {
+            prefs.cleanIncludeCritical = it
+            onFilterChanged()
+        }
+        addView(cbCleanCritical)
+        cbCleanNoPkg = checkBox("包含无包名进程（原生守护 / 内核线程，危险）") {
+            prefs.cleanIncludeNoPkg = it
+            onFilterChanged()
+        }
+        addView(cbCleanNoPkg)
+        cbCleanSystem = checkBox("包含系统应用（关闭则只列出用户应用）") {
+            prefs.cleanIncludeSystem = it
+            onFilterChanged()
+        }
+        addView(cbCleanSystem)
+
         addView(groupLabel("启动"))
         cbBoot = checkBox("开机自动启动") { prefs.bootStart = it }
         addView(cbBoot)
+    }
+
+    /** 过滤规则变化：作废旧的内存快照，让下次展开按新规则重扫。 */
+    private fun onFilterChanged() {
+        ProcScanner.invalidateSnapshot()
+        onChange()
     }
 
     /** 分应用保活时长管理：列出已安装应用，逐个设置/清除独立时长。 */
@@ -219,6 +265,12 @@ class SettingsPanel(
         btnKeepAliveDefault.text = kaLabels[kaValues.indexOf(ka).let { if (it >= 0) it else 1 }]
         val n = prefs.keepAlivePerApp.size
         btnKeepAliveApps.text = if (n == 0) "管理应用时长" else "管理应用时长（已配置 $n 个）"
+        btnCleanLimit.text = cleanLimitLabels[
+            cleanLimitValues.indexOf(prefs.cleanMaxRows).let { if (it >= 0) it else 4 }]
+        cbCleanFg.isChecked = prefs.cleanIncludeForeground
+        cbCleanCritical.isChecked = prefs.cleanIncludeCritical
+        cbCleanNoPkg.isChecked = prefs.cleanIncludeNoPkg
+        cbCleanSystem.isChecked = prefs.cleanIncludeSystem
     }
 
     // ---- 小控件 ----

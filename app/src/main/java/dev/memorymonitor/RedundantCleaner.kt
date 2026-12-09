@@ -22,6 +22,26 @@ import android.content.pm.PackageManager
  */
 object RedundantCleaner {
 
+    /**
+     * 清理候选的过滤规则，全部来自设置面板。
+     * 每项为 true 表示「把这一类也列入候选」；自身进程永远排除，不受配置影响。
+     */
+    data class CleanFilter(
+        val includeForeground: Boolean = false,
+        val includeCritical: Boolean = false,
+        val includeNoPkg: Boolean = false,
+        val includeSystem: Boolean = true,
+    ) {
+        companion object {
+            fun from(prefs: Prefs) = CleanFilter(
+                includeForeground = prefs.cleanIncludeForeground,
+                includeCritical = prefs.cleanIncludeCritical,
+                includeNoPkg = prefs.cleanIncludeNoPkg,
+                includeSystem = prefs.cleanIncludeSystem,
+            )
+        }
+    }
+
     data class Result(
         val ok: Int,
         val total: Int,
@@ -77,16 +97,35 @@ object RedundantCleaner {
      * 释放量应是这些进程之和，而不是只算最大那个。
      * 无包名进程无法用 am force-stop 清理，因此不进入候选。
      */
-    fun smartCandidatesFrom(all: List<ProcScanner.Proc>, selfPid: Int): List<ProcScanner.Proc> {
+    fun smartCandidatesFrom(
+        all: List<ProcScanner.Proc>,
+        selfPid: Int,
+        filter: CleanFilter = CleanFilter()
+    ): List<ProcScanner.Proc> {
         val fg = foreground()
         val eligible = all.filter { p ->
-            !p.packageName.isNullOrBlank() &&
-                    p.pid != selfPid &&
-                    p.packageName != fg &&
-                    ProcessKiller.protectionReason(p, selfPid) == null
+            val pkg = p.packageName
+            // 自身进程永远排除：force-stop 自己会导致应用自杀，不受设置影响。
+            if (p.pid == selfPid) return@filter false
+            // 无包名进程（native daemon / 内核线程）：默认排除，可在设置里放行。
+            // 放行时仍需满足「关键组件」开关——内核/系统原生进程即使放行无包名也
+            // 属于高危，由 critical 开关统一把关，避免误停 system_server / zygote。
+            if (pkg.isNullOrBlank()) {
+                if (!filter.includeNoPkg) return@filter false
+                val native = p.uid in 0..9999 || p.comm.startsWith("[")
+                if (native && !filter.includeCritical) return@filter false
+            } else {
+                // 前台应用：默认排除。
+                if (!filter.includeForeground && pkg == fg) return@filter false
+                // 关键组件（SystemUI / launcher / Phone / Shizuku / 本应用等）。
+                if (!filter.includeCritical && ProcessKiller.isCriticalPackage(pkg)) return@filter false
+                // 系统应用：默认包含，可关闭只看用户应用。
+                if (!filter.includeSystem && p.isSystem) return@filter false
+            }
+            true
         }
         return eligible
-            .groupBy { it.packageName!! }
+            .groupBy { it.packageName ?: it.identifier }
             .map { (_, group) ->
                 val lead = group.maxByOrNull { it.totalKb }!!
                 if (group.size == 1) lead else {
@@ -113,7 +152,7 @@ object RedundantCleaner {
             .sortedByDescending { it.totalKb }
     }
 
-    /** Both groups, de-duplicated by package, sorted by memory. Excludes foreground. */
+    /** Both groups, de-duplicated by package, sorted by memory. Filter comes from settings. */
     fun smartCandidates(pm: PackageManager, am: ActivityManager, selfPid: Int): List<ProcScanner.Proc> =
         smartCandidatesFrom(ProcScanner.scan(pm, am), selfPid)
 
@@ -124,6 +163,7 @@ object RedundantCleaner {
      */
     fun smartCandidatesFast(context: Context, forceRefresh: Boolean = false): List<ProcScanner.Proc> {
         val selfPid = android.os.Process.myPid()
+        val filter = CleanFilter.from(Prefs(context))
         if (forceRefresh) ProcScanner.invalidateSnapshot()
         val all = if (!forceRefresh) ProcScanner.takeSnapshot() else null
         val source = if (all != null) {
@@ -132,7 +172,7 @@ object RedundantCleaner {
             val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
             ProcScanner.scan(context.packageManager, am)
         }
-        return smartCandidatesFrom(source, selfPid)
+        return smartCandidatesFrom(source, selfPid, filter)
     }
 
     /**
@@ -148,17 +188,18 @@ object RedundantCleaner {
         forceRefresh: Boolean = false
     ): List<ProcScanner.Proc> {
         val selfPid = android.os.Process.myPid()
+        val filter = CleanFilter.from(Prefs(context))
         if (forceRefresh) ProcScanner.invalidateSnapshot()
         val all = if (!forceRefresh) ProcScanner.takeSnapshot() else null
         if (all != null) {
             // 快照已含细分内存，过滤即可，零 shell、零 smaps。
-            return smartCandidatesFrom(all, selfPid)
+            return smartCandidatesFrom(all, selfPid, filter)
         }
         val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         val scanned = ProcScanner.scan(context.packageManager, am)
         // 只给候选进程读 smaps：整机几百个进程里真正可清理的通常只有几十个，
         // 少读一大截，清理页首次打开也快得多。
-        val enriched = ProcScanner.withBreakdowns(smartCandidatesFrom(scanned, selfPid))
+        val enriched = ProcScanner.withBreakdowns(smartCandidatesFrom(scanned, selfPid, filter))
         ProcScanner.publishSnapshot(enriched)
         return enriched
     }
@@ -168,7 +209,10 @@ object RedundantCleaner {
         cachedSystemCandidates(pm, am, selfPid).sortedByDescending { it.totalKb }
 
     /** Scan and clean in one shot — used by the tile and process-page callers. */
-    fun clean(context: Context): Result = cleanSnapshot(preview(context))
+    fun clean(context: Context): Result {
+        ProcScanner.invalidateSnapshot() // 一键清理始终现场重扫，不吃旧快照
+        return cleanSnapshot(preview(context))
+    }
 
     /**
      * Clean exactly the packages captured in [snapshot].
@@ -211,8 +255,11 @@ object RedundantCleaner {
         val prefs = Prefs(context)
         val selection = prefs.redundantSelection
         val selfPid = android.os.Process.myPid()
-        val targets = smartCandidates(context.packageManager, am, selfPid)
-            .filter { selection[it.packageName] != false }
+        val targets = smartCandidatesFrom(
+            ProcScanner.scan(context.packageManager, am),
+            selfPid,
+            CleanFilter.from(prefs)
+        ).filter { selection[it.packageName] != false }
         val byPkg: Map<String, Long> = targets
             .groupBy { it.packageName ?: it.pid.toString() }
             .mapValues { (_, group) -> group.sumOf { it.totalKb } }

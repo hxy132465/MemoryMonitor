@@ -112,6 +112,33 @@ class Prefs(context: Context) {
         get() = sp.getBoolean(KEY_REMEMBER_CLEAN, true)
         set(value) = sp.edit().putBoolean(KEY_REMEMBER_CLEAN, value).apply()
 
+    // ---- 清理候选过滤规则（悬浮窗 + App 内清理页共用）----
+
+    /** 是否把「当前前台应用」也列入清理候选。默认排除，避免误停正在使用的应用。 */
+    var cleanIncludeForeground: Boolean
+        get() = sp.getBoolean(KEY_CLEAN_INCLUDE_FG, false)
+        set(value) = sp.edit().putBoolean(KEY_CLEAN_INCLUDE_FG, value).apply()
+
+    /** 是否把关键组件（SystemUI / launcher / Phone / Shizuku / 本应用等）列入候选。默认排除。 */
+    var cleanIncludeCritical: Boolean
+        get() = sp.getBoolean(KEY_CLEAN_INCLUDE_CRITICAL, false)
+        set(value) = sp.edit().putBoolean(KEY_CLEAN_INCLUDE_CRITICAL, value).apply()
+
+    /** 是否把无包名进程（native daemon / 内核线程）列入候选。默认排除。 */
+    var cleanIncludeNoPkg: Boolean
+        get() = sp.getBoolean(KEY_CLEAN_INCLUDE_NOPKG, false)
+        set(value) = sp.edit().putBoolean(KEY_CLEAN_INCLUDE_NOPKG, value).apply()
+
+    /** 是否把系统应用（uid<10000 或系统分区）列入候选。默认包含。 */
+    var cleanIncludeSystem: Boolean
+        get() = sp.getBoolean(KEY_CLEAN_INCLUDE_SYSTEM, true)
+        set(value) = sp.edit().putBoolean(KEY_CLEAN_INCLUDE_SYSTEM, value).apply()
+
+    /** 清理列表最多显示多少项。默认 500；0=不限制。 */
+    var cleanMaxRows: Int
+        get() = sp.getInt(KEY_CLEAN_MAX_ROWS, DEFAULT_CLEAN_MAX_ROWS)
+        set(value) = sp.edit().putInt(KEY_CLEAN_MAX_ROWS, value).apply()
+
     // ---- 临时保活状态（见 ForegroundKeepAlive）----
     // 五个字段必须同时写入/清除，否则撤销时会丢失"还原原状"所需的信息
     // （例如原 standby bucket），所以统一用 setKeepAlive/clearKeepAlive，不暴露单字段 setter。
@@ -204,6 +231,11 @@ class Prefs(context: Context) {
         private const val KEY_MONITOR_ENABLED = "monitor_enabled"
         private const val KEY_REDUNDANT_SELECTION = "redundant_selection"
         private const val KEY_REMEMBER_CLEAN = "remember_clean_selection"
+        private const val KEY_CLEAN_INCLUDE_FG = "clean_include_fg"
+        private const val KEY_CLEAN_INCLUDE_CRITICAL = "clean_include_critical"
+        private const val KEY_CLEAN_INCLUDE_NOPKG = "clean_include_nopkg"
+        private const val KEY_CLEAN_INCLUDE_SYSTEM = "clean_include_system"
+        private const val KEY_CLEAN_MAX_ROWS = "clean_max_rows"
         private const val KEY_KEEP_PKG = "keepalive_pkg"
         private const val KEY_KEEP_LABEL = "keepalive_label"
         private const val KEY_KEEP_UNTIL = "keepalive_until"
@@ -219,6 +251,7 @@ class Prefs(context: Context) {
         const val DEFAULT_THRESHOLD = 85
         const val DEFAULT_SCALE = 100
         const val DEFAULT_OPACITY = 85
+        const val DEFAULT_CLEAN_MAX_ROWS = 500
 
         const val PRESET_CUSTOM = 0
         const val PRESET_TOP_LEFT = 1

@@ -57,6 +57,9 @@ object ProcessKiller {
         false
     }
 
+    /** Whether [pkg] is one of the critical packages that must stay out of the clean list. */
+    fun isCriticalPackage(pkg: String?): Boolean = pkg != null && pkg in CRITICAL_PACKAGES
+
     /**
      * Returns a non-null reason when the process must not be killed.
      *

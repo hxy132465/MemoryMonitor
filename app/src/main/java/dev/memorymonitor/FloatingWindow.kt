@@ -1110,10 +1110,9 @@ class FloatingWindow(
         // 重建列表时把所有"露出选项"的行复位，避免复用后停在一半的位置。
         openReveal?.closeNow()
         openReveal = null
-        // 列表本身是 ScrollView，可完整滚动。旧的 30 项硬截断会在真机上
-        // （候选常超过 30）砍掉第 31 项之后的所有进程 = 用户说的"有的扫不到"。
-        // 上限提到 500 仅作极端兜底，正常机型不会触发。
-        val shown = cleanItems.take(MAX_CLEAN_ROWS)
+        // 显示上限来自设置（0=不限）。列表本身是 ScrollView，可完整滚动。
+        val limit = cleanRowLimit()
+        val shown = if (limit > 0) cleanItems.take(limit) else cleanItems
         shown.forEachIndexed { idx, p ->
             val h = if (idx < cleanRows.size) cleanRows[idx] else CleanRow(context).also { cleanRows.add(it) }
             val k = key(p)
@@ -1157,9 +1156,9 @@ class FloatingWindow(
             ).apply { bottomMargin = dp(2) })
             if (isExpanded) box.addView(buildTreeView(k, p))
         }
-        if (cleanItems.size > MAX_CLEAN_ROWS) {
+        if (limit > 0 && cleanItems.size > limit) {
             val tip = TextView(context).apply {
-                text = "仅显示占用最高 $MAX_CLEAN_ROWS 项（共 ${cleanItems.size} 项）"
+                text = "仅显示占用最高 $limit 项（共 ${cleanItems.size} 项，可在设置调高上限）"
                 setTextColor(Color.parseColor("#90A4AE"))
                 setTextSize(TypedValue.COMPLEX_UNIT_DIP, 9f)
                 setPadding(dp(6), dp(4), dp(6), dp(4))
@@ -1269,10 +1268,15 @@ class FloatingWindow(
 
     /** 只更新勾选框状态，不重建列表（全选/刷新统计时用）。 */
     private fun renderRowStates() {
-        cleanItems.take(MAX_CLEAN_ROWS).forEachIndexed { idx, p ->
+        val limit = cleanRowLimit()
+        val shown = if (limit > 0) cleanItems.take(limit) else cleanItems
+        shown.forEachIndexed { idx, p ->
             if (idx < cleanRows.size) cleanRows[idx].check.isChecked = selection[key(p)] != false
         }
     }
+
+    /** 显示上限（来自设置，0=不限）。 */
+    private fun cleanRowLimit(): Int = prefs.cleanMaxRows
 
     private fun selectedItems(): List<ProcScanner.Proc> =
         cleanItems.filter { selection[key(it)] != false }
@@ -1367,6 +1371,5 @@ class FloatingWindow(
     companion object {
         private val COLOR_OK = Color.parseColor("#66BB6A")
         private val COLOR_HIGH = Color.parseColor("#EF5350")
-        private const val MAX_CLEAN_ROWS = 500
     }
 }

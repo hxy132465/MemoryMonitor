@@ -373,7 +373,9 @@ class CleanableView(private val host: ProcessListActivity) : LinearLayout(host) 
     }
 
     private fun applyItems(newItems: List<ProcScanner.Proc>) {
-        items = newItems
+        // 显示上限来自设置（0=不限），与悬浮窗口径一致。
+        val limit = prefs.cleanMaxRows
+        items = if (limit > 0) newItems.take(limit) else newItems
         val remembered = prefs.redundantSelection
         if (selection.isEmpty()) {
             items.forEach { selection[it.key()] = remembered[it.key()] != false }
