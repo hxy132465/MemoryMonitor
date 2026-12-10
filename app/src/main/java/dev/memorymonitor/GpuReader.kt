@@ -6,16 +6,15 @@ package dev.memorymonitor
  * 口径说明（重要，UI 必须如实标注）：
  * - Android 没有「按进程 GPU 占用率」的公开 API，sysfs 里的 GPU 计数器都是**全设备**的。
  *   因此这里给出的 GPU 占用率是全设备口径，不能归因到单个 App。CPU 同样是全设备（所有核合计）。
- * - GPU 数据源按可靠性回退：
- *   1) 高通 Adreno  `/sys/class/kgsl/kgsl-3d0/gpubusy`（两个累计计数 busy/total）→ 取两次差值算占用率；
- *   2) kgsl/devfreq `gpu_busy_percentage`（已是 0~100 百分比，直接读）；
- *   3) Mali         `utilisation` / `utilisation_clamped`（0~100）；
- *   4) 联发科 GED    `gpu_utilisation`。
- * - 这些计数器绝大多数是**累计值**（自开机以来的 busy/total），单次读只能得到平均值，
- *   必须两次采样取差才有「当前占用率」意义。因此首次采样返回 null，第二次起才有值。
- * - 任何一步读不到都返回 null（GPU=不支持/无权限），绝不编造数字。
+ * - GPU 数据源不写死单一路径，而是**动态扫描**所有常见候选节点，按可靠性回退：
+ *   1) 高通 Adreno `gpubusy`（busy/total 两个累计计数）→ 取两次差值算占用率（最准）；
+ *   2) `gpu_busy_percentage` / devfreq `loading`（已是 0~100 百分比，直接读）；
+ *   3) Mali `utilisation` / `utilisation_clamped`、联发科 GED `gpu_utilisation`（0~100）。
+ * - 累计型计数器必须两次采样取差才有「当前占用率」意义，因此首次采样 GPU 返回 null，第二次起才有值。
+ * - 读不到就返回 null，并把「Shizuku 授权状态 / 找到几个节点 / 每个节点的值或 NO_READ」写进
+ *   detail 供长按诊断，明确区分「无权限」与「机型无对应节点」，绝不编造数字。
  *
- * 所有 shell 走 [ShellExec]，因此 Shizuku（ADB/root）授权后可读到普通权限读不到的节点。
+ * 所有 shell 走 [ShellExec]，Shizuku（ADB/root）授权后可读到普通权限读不到的节点。
  */
 object GpuReader {
 
@@ -28,32 +27,27 @@ object GpuReader {
         val hasGpu: Boolean get() = gpuPercent != null
     }
 
-    // 一次 shell 调用抓全部候选节点，带键前缀便于解析。
+    /** 单个候选 GPU 节点：类型 / 路径 / 读数（NO_READ = 存在但无权限读）。 */
+    private data class Probe(val type: String, val path: String, val value: String)
+
+    // 一次 shell 调用抓全部候选节点。probe 对每个候选：存在且可读→"TYPE|路径|值"；
+    // 存在但不可读→"TYPE|路径|NO_READ"；不存在→不输出。这样诊断能精确区分三种情况。
     private val SCRIPT = """
         echo "CPU|${'$'}(head -n 1 /proc/stat 2>/dev/null)"
-        for f in /sys/class/kgsl/kgsl-3d0/gpubusy \
-                 /sys/devices/platform/kgsl-3d0.0/kgsl/kgsl-3d0/gpubusy \
-                 /sys/devices/platform/kgsl-3d0/kgsl/kgsl-3d0/gpubusy; do
-            [ -r "${'$'}f" ] && echo "KS|${'$'}(cat "${'$'}f" 2>/dev/null)"
-        done
-        for f in /sys/class/kgsl/kgsl-3d0/gpu_busy_percentage \
-                 /sys/class/devfreq/*/gpu_busy_percentage; do
-            [ -r "${'$'}f" ] && echo "GP|${'$'}(cat "${'$'}f" 2>/dev/null)"
-        done
-        for f in /sys/class/misc/mali0/device/utilisation \
-                 /sys/class/misc/mali0/device/utilisation_clamped \
-                 /sys/kernel/ged/hal/gpu_utilisation \
-                 /sys/kernel/gpu/gpu_busy; do
-            [ -r "${'$'}f" ] && echo "ML|${'$'}(cat "${'$'}f" 2>/dev/null)"
-        done
+        probe() { pp="${'$'}2"; if [ -e "${'$'}pp" ]; then if [ -r "${'$'}pp" ]; then vv=${'$'}(head -n 1 "${'$'}pp" 2>/dev/null); echo "${'$'}1|${'$'}pp|${'$'}vv"; else echo "${'$'}1|${'$'}pp|NO_READ"; fi; fi; }
+        for f in /sys/class/kgsl/*/gpubusy /sys/devices/platform/kgsl*/kgsl/*/gpubusy /sys/devices/platform/kgsl-3d0/kgsl/kgsl-3d0/gpubusy; do probe KS "${'$'}f"; done
+        for d in /sys/class/devfreq/*; do for n in gpu_busy_percentage loading; do probe GP "${'$'}d/${'$'}n"; done; done
+        for d in /sys/class/misc/mali* /sys/devices/platform/mali* /sys/devices/platform/*/mali*; do for n in utilisation utilisation_clamped utilization; do probe ML "${'$'}d/device/${'$'}n"; probe ML "${'$'}d/${'$'}n"; done; done
+        for f in /sys/kernel/ged/hal/gpu_utilisation /sys/module/ged/parameters/gpu_utilisation /sys/kernel/gpu/gpu_busy; do probe ML "${'$'}f"; done
     """.trimIndent()
 
     // CPU 差值基线：/proc/stat 的 total jiffies 与 busy jiffies
     private var prevCpuTotal: Long = -1L
     private var prevCpuBusy: Long = -1L
-    // GPU 差值基线：gpubusy 的 busy / total 累计计数
+    // GPU 差值基线：gpubusy 的 busy / total 累计计数（按节点路径隔离，换节点自动重建）
     private var prevGpuBusy: Long = -1L
     private var prevGpuTotal: Long = -1L
+    private var prevGpuPath = ""
 
     private var lastMs = 0L
     private var cached = Usage(null, null, "待采样", "")
@@ -63,7 +57,7 @@ object GpuReader {
     /** 重置基线：切后台久置后回来、或授权状态变化时调用，避免拿陈旧的累计值算差值。 */
     fun reset() {
         prevCpuTotal = -1L; prevCpuBusy = -1L
-        prevGpuBusy = -1L; prevGpuTotal = -1L
+        prevGpuBusy = -1L; prevGpuTotal = -1L; prevGpuPath = ""
         lastMs = 0L
         cached = Usage(null, null, "待采样", "")
     }
@@ -84,56 +78,74 @@ object GpuReader {
         val cpuLine = lines.firstOrNull { it.startsWith("CPU|") }?.removePrefix("CPU|")?.trim()
         val cpuPct = computeCpu(cpuLine)
 
-        // ---- GPU：按优先级解析 ----
-        val ksRaw = lines.firstOrNull { it.startsWith("KS|") }?.removePrefix("KS|")?.trim()
-        val gpRaw = lines.firstOrNull { it.startsWith("GP|") }?.removePrefix("GP|")?.trim()
-        val mlRaw = lines.firstOrNull { it.startsWith("ML|") }?.removePrefix("ML|")?.trim()
+        // ---- 解析候选节点 ----
+        val probes = lines.mapNotNull { ln ->
+            val parts = ln.split("|", limit = 3)
+            if (parts.size == 3 && (parts[0] == "KS" || parts[0] == "GP" || parts[0] == "ML"))
+                Probe(parts[0], parts[1], parts[2]) else null
+        }
 
         var gpuPct: Float? = null
         var source = "不支持 / 无权限"
-        val diag = StringBuilder()
 
         // ① gpubusy 差值（最准）：内容是 "busy total" 两个累计计数
-        val ks = ksRaw?.split(Regex("\\s+"))?.mapNotNull { it.toLongOrNull() }
-        if (ks != null && ks.size >= 2) {
-            val busy = ks[0]; val total = ks[1]
-            diag.append("gpubusy busy=$busy total=$total")
-            if (total > 0 && prevGpuBusy >= 0 && prevGpuTotal >= 0 && total >= prevGpuTotal) {
-                val db = (busy - prevGpuBusy).coerceAtLeast(0)
-                val dt = (total - prevGpuTotal).coerceAtLeast(0)
-                if (dt > 0) {
-                    gpuPct = ((db.toDouble() / dt) * 100.0).toFloat().coerceIn(0f, 100f)
-                    source = "高通 Adreno（gpubusy 差值）"
+        val ks = probes.firstOrNull { it.type == "KS" && it.value != "NO_READ" }
+        if (ks != null) {
+            val nums = ks.value.split(Regex("\\s+")).mapNotNull { it.toLongOrNull() }
+            if (nums.size >= 2) {
+                val busy = nums[0]; val total = nums[1]
+                // 节点换了就重建基线，避免拿 A 节点的累计值给 B 节点算差
+                if (ks.path != prevGpuPath) {
+                    prevGpuBusy = -1L; prevGpuTotal = -1L; prevGpuPath = ks.path
+                }
+                if (total > 0 && prevGpuBusy >= 0 && prevGpuTotal >= 0 && total >= prevGpuTotal) {
+                    val db = (busy - prevGpuBusy).coerceAtLeast(0)
+                    val dt = (total - prevGpuTotal).coerceAtLeast(0)
+                    if (dt > 0) {
+                        gpuPct = ((db.toDouble() / dt) * 100.0).toFloat().coerceIn(0f, 100f)
+                        source = "高通 Adreno（gpubusy 差值）"
+                    }
+                }
+                prevGpuBusy = busy; prevGpuTotal = total
+            }
+        }
+
+        // ② 单值百分比：gpu_busy_percentage / devfreq loading / Mali utilisation / GED。
+        //    只认路径里带 gpu/kgsl/mali/utilisation 关键字的，避免把 DDR/CPU 的 loading 误当 GPU。
+        if (gpuPct == null) {
+            val cand = probes.firstOrNull { p ->
+                val readable = p.value != "NO_READ" && p.value.isNotEmpty()
+                val path = p.path.lowercase()
+                val isGpuish = path.contains("gpu") || path.contains("kgsl") || path.contains("mali") ||
+                        path.contains("utilisation") || path.contains("utilization")
+                readable && isGpuish
+            }
+            if (cand != null) {
+                val v = cand.value.split(Regex("\\s+")).firstOrNull()?.toFloatOrNull()
+                if (v != null) {
+                    gpuPct = v.coerceIn(0f, 100f)
+                    source = when {
+                        cand.path.contains("gpu_busy_percentage", true) -> "GPU busy percentage"
+                        cand.path.contains("loading", true) -> "devfreq loading"
+                        cand.path.contains("ged", true) -> "联发科 GED utilisation"
+                        else -> "Mali utilisation"
+                    }
                 }
             }
-            prevGpuBusy = busy; prevGpuTotal = total
         }
 
-        // ② gpu_busy_percentage：已是百分比，直接读
-        if (gpuPct == null) {
-            val v = gpRaw?.split(Regex("\\s+"))?.firstOrNull()?.toFloatOrNull()
-            if (v != null) {
-                gpuPct = v.coerceIn(0f, 100f)
-                source = "GPU busy percentage"
-                diag.append(if (diag.isEmpty()) "" else " · ").append("busy%=$v")
-            }
+        // ---- 诊断：明确区分「无权限」与「机型无节点」 ----
+        val authorized = ShellExec.isAuthorized()
+        val diag = StringBuilder()
+        diag.append(if (authorized) "Shizuku已授权" else "Shizuku未授权(仅app级)")
+        if (probes.isEmpty()) {
+            diag.append(" · 未发现任何GPU节点(机型无对应路径或路径被隐藏)")
+        } else {
+            diag.append(" · 发现${probes.size}个GPU节点: ")
+            diag.append(probes.take(6).joinToString(", ") {
+                "${it.path.substringAfterLast('/')}=${it.value}"
+            })
         }
-
-        // ③ Mali / GED utilisation：0~100
-        if (gpuPct == null) {
-            val v = mlRaw?.split(Regex("\\s+"))?.firstOrNull()?.toFloatOrNull()
-            if (v != null) {
-                gpuPct = v.coerceIn(0f, 100f)
-                source = "Mali / GED utilisation"
-                diag.append(if (diag.isEmpty()) "" else " · ").append("util=$v")
-            }
-        }
-
-        if (cpuLine != null) {
-            diag.append(if (diag.isEmpty()) "" else " · ").append("/proc/stat 已读")
-        }
-        if (diag.isEmpty()) diag.append("无可用 GPU 节点")
-
         cached = Usage(cpuPct, gpuPct, source, diag.toString())
         return cached
     }
