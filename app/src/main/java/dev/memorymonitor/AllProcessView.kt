@@ -37,6 +37,8 @@ import android.widget.Toast
 class AllProcessView(private val host: ProcessListActivity) : LinearLayout(host) {
 
     private val handler = Handler(Looper.getMainLooper())
+    // 与悬浮窗共用同一个刷新间隔设置：每次 tick 实时读取，改设置后下一轮即生效。
+    private val prefs = Prefs(host)
 
     private lateinit var tvMode: TextView
     private lateinit var tvUsage: TextView
@@ -60,7 +62,7 @@ class AllProcessView(private val host: ProcessListActivity) : LinearLayout(host)
     // 当前保活中的应用包名，用于给列表项染色。仅在刷新/保活变化时读取一次。
     private var keepAlivePkg: String? = null
     private var loadedOnce = false
-    // 顶部「全设备状态」行：仅在「全部进程」标签可见时按 2s 定时刷新，切走即停，避免常驻开销。
+    // 顶部「全设备状态」行：仅在「全部进程」标签可见时按设置的刷新间隔定时刷新，切走即停，避免常驻开销。
     private var usageVisible = false
     private val usageTick = object : Runnable {
         override fun run() {
@@ -83,7 +85,8 @@ class AllProcessView(private val host: ProcessListActivity) : LinearLayout(host)
                     renderUsage(u)
                 }
             }.start()
-            handler.postDelayed(this, 2000L)
+            // 与悬浮窗共用设置的刷新间隔（下限 500ms，防止设得过短导致空转）。
+            handler.postDelayed(this, prefs.intervalMs.coerceAtLeast(500L))
         }
     }
 
@@ -317,7 +320,7 @@ class AllProcessView(private val host: ProcessListActivity) : LinearLayout(host)
         usageVisible = true
         if (!loadedOnce) refresh()
         handler.removeCallbacks(usageTick)
-        usageTick.run()   // 立即刷一次，不必等 2s
+        usageTick.run()   // 立即刷一次，不必等下一个间隔
     }
 
     /** 切到「可清理」标签时暂停占用率刷新，避免后台常驻开销。 */
