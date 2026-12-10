@@ -43,6 +43,9 @@ class FloatingWindow(
     private var root: LinearLayout? = null
     private var tvPercent: TextView? = null
     private var tvSummary: TextView? = null
+    private var tvUsage: TextView? = null
+    private var lastUsageText = ""
+    private var usageTickCount = 0   // 悬浮窗降频：每 3 轮采样读一次，控制 app 自身开销
     private var bar: ProgressBar? = null
     private var detailBox: LinearLayout? = null
     private var tvDetail: TextView? = null
@@ -130,9 +133,14 @@ class FloatingWindow(
     }
 
     private fun clearRefs() {
+        // 先释放行 View 与展开树（含 removeAllViews），再断开窗口根引用。
+        releaseCleanViews()
         root = null
         tvPercent = null
         tvSummary = null
+        tvUsage = null
+        lastUsageText = ""
+        usageTickCount = 0
         bar = null
         detailBox = null
         tvDetail = null
@@ -147,15 +155,9 @@ class FloatingWindow(
         btnRefreshClean = null
         cbRemember = null
         btnDoClean = null
-        cleanRows.clear()
         cleanItems = emptyList()
         selection.clear()
-        expandedKeys.clear()
-        treeCache.clear()
-        treeAnimated.clear()
-        treeGen++
         cleanPanelVisible = false
-        openReveal = null
         lastInfo = null
         lastPercent = -1
         lastSummary = ""
@@ -301,6 +303,29 @@ class FloatingWindow(
         }
         // 跟随采样节奏（默认 2s）刷新倒计时；文本未变时不做任何 View 操作。
         refreshProtect()
+        refreshUsage()
+    }
+
+    /**
+     * 全设备 CPU/GPU 占用：在 update 的采样节奏上起一次性后台线程读 sysfs，
+     * 回主线程更新。GpuReader 内部有 350ms 节流与差值基线，重复调用开销很小；
+     * 文本未变时不碰 View。读不到 GPU 时如实显示「不支持」，不造假。
+     */
+    private fun refreshUsage() {
+        // 悬浮窗以低占用为先：每 3 轮采样（默认约 6s）才读一次 sysfs。
+        // 首次（tickCount==0）立即读，让占用行尽快有值。
+        if (usageTickCount++ % 3 != 0) return
+        Thread {
+            val u = GpuReader.sample()
+            val cpu = u.cpuPercent?.let { String.format("%.0f%%", it) } ?: "--%"
+            val gpu = u.gpuPercent?.let { String.format("%.0f%%", it) } ?: "不支持"
+            val text = "CPU $cpu · GPU $gpu（全设备）"
+            handler.post {
+                if (!added || text == lastUsageText) return@post
+                tvUsage?.text = text
+                lastUsageText = text
+            }
+        }.start()
     }
 
     /** 保活按钮文案与配色：未开启是灰色引导，生效中是绿色倒计时。 */
@@ -595,6 +620,21 @@ class FloatingWindow(
         header.addView(tvPercent)
         header.addView(tvSummary)
         root.addView(header)
+
+        // 全设备 CPU / GPU 占用行：紧跟 header，折叠时也常驻可见。
+        // GPU 是整机口径（Android 无按进程 GPU API），长按看数据源说明。
+        tvUsage = TextView(context).apply {
+            text = "CPU --% · GPU 读取中"
+            setTextColor(Color.parseColor("#B3FFFFFF"))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10f)
+            setPadding(dp(10), 0, dp(10), dp(2))
+            setOnLongClickListener {
+                val u = GpuReader.sample(force = true)
+                Toast.makeText(context, "全设备口径（非单个进程）\nGPU 来源：${u.gpuSource}\n${u.detail}", Toast.LENGTH_LONG).show()
+                true
+            }
+        }
+        root.addView(tvUsage)
 
         bar = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
@@ -912,7 +952,9 @@ class FloatingWindow(
         cleanPanelVisible = !cleanPanelVisible
         cleanPanel?.visibility = if (cleanPanelVisible) View.VISIBLE else View.GONE
         btnClean?.text = if (cleanPanelVisible) "▾ 收起清理列表" else "⚡ 内存清理（点此勾选）"
-        if (cleanPanelVisible) Anim.fadeIn(cleanPanel)
+        // 收起时释放较重的行 View 与展开态缓存；只保留轻量的 Proc 快照
+        // （TTL 内再打开无需重扫），避免几百个 CleanRow 常驻内存。
+        if (cleanPanelVisible) Anim.fadeIn(cleanPanel) else releaseCleanViews()
         root?.post {
             // 先用真实布局高度兜一次底（不同 ROM 字体缩放会让"估算值"失效），
             // 再贴边——顺序不能反，否则会按溢出前的高度算位置。
@@ -920,6 +962,23 @@ class FloatingWindow(
             applyPosition()
         }
         if (cleanPanelVisible) scanClean()
+    }
+
+    /**
+     * 收起清理面板时释放"重"对象：行 View（CleanRow 内含 SwipeReveal、
+     * SwipeKeepAlive、多个 TextView）、展开的进程/线程树缓存与选项动画。
+     * 只保留轻量的 Proc 快照（cleanItems）与勾选状态（selection），
+     * 因此再次打开在 TTL 内无需重扫，且不会有几百个行 View 常驻。
+     */
+    private fun releaseCleanViews() {
+        listBox?.removeAllViews()
+        cleanRows.clear()
+        treeCache.clear()
+        expandedKeys.clear()
+        treeAnimated.clear()
+        treeGen++
+        openReveal?.closeNow()
+        openReveal = null
     }
 
     /**
@@ -1155,6 +1214,10 @@ class FloatingWindow(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(2) })
             if (isExpanded) box.addView(buildTreeView(k, p))
+        }
+        // 上限调小 / 列表变短后，裁掉池里多余的行 View，避免它们常驻内存。
+        if (cleanRows.size > shown.size) {
+            repeat(cleanRows.size - shown.size) { cleanRows.removeAt(cleanRows.size - 1) }
         }
         if (limit > 0 && cleanItems.size > limit) {
             val tip = TextView(context).apply {

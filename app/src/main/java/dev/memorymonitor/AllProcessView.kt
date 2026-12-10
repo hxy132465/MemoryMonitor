@@ -39,6 +39,7 @@ class AllProcessView(private val host: ProcessListActivity) : LinearLayout(host)
     private val handler = Handler(Looper.getMainLooper())
 
     private lateinit var tvMode: TextView
+    private lateinit var tvUsage: TextView
     private lateinit var tvSummary: TextView
     private lateinit var listView: ListView
     private lateinit var etSearch: EditText
@@ -59,6 +60,32 @@ class AllProcessView(private val host: ProcessListActivity) : LinearLayout(host)
     // 当前保活中的应用包名，用于给列表项染色。仅在刷新/保活变化时读取一次。
     private var keepAlivePkg: String? = null
     private var loadedOnce = false
+    // 顶部「全设备占用」行：仅在「全部进程」标签可见时按 2s 定时刷新，切走即停，避免常驻开销。
+    private var usageVisible = false
+    private val usageTick = object : Runnable {
+        override fun run() {
+            if (!usageVisible || host.isFinishing || host.isDestroyed) return
+            Thread {
+                // ① 轻量刷新每进程 CPU%（一次 /proc 遍历，不重跑 ps/smaps）
+                //    仅在非扫描中做：扫描本身也在更新 jiffies 基线，并发会互相污染。
+                if (!refreshing && processes.isNotEmpty()) {
+                    val updated = ProcScanner.refreshCpu(processes)
+                    handler.post {
+                        if (!usageVisible || host.isFinishing || host.isDestroyed) return@post
+                        processes = updated
+                        renderList()   // 仅替换数字；按 CPU 排序时会重排（合理）
+                    }
+                }
+                // ② 全设备 CPU/GPU 占用行
+                val u = GpuReader.sample()
+                handler.post {
+                    if (!usageVisible || host.isFinishing || host.isDestroyed) return@post
+                    renderUsage(u)
+                }
+            }.start()
+            handler.postDelayed(this, 2000L)
+        }
+    }
 
     private val sortLabels = arrayOf("按扫描顺序", "按内存排序", "按 CPU 排序", "按名称排序")
     private val filterLabels = arrayOf("全部进程", "用户应用", "系统进程", "大内存 >50MB")
@@ -81,7 +108,7 @@ class AllProcessView(private val host: ProcessListActivity) : LinearLayout(host)
                 row.tag = h
                 Anim.bindPress(row)   // 按下即反馈（一次绑定，复用不重复）
             }
-            h.icon.setImageDrawable(p.icon)
+            h.icon.setImageDrawable(ProcScanner.iconForProc(host.packageManager, p))
             h.name.text = p.label
             // 明确标出系统/用户，避免"看着像用户应用却被归到系统"的困惑
             val kind = if (p.isSystem) "系统" else "用户"
@@ -140,6 +167,22 @@ class AllProcessView(private val host: ProcessListActivity) : LinearLayout(host)
             setPadding(px(12), px(8), px(12), px(8))
         }
         addView(tvMode, LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+
+        // 全设备 CPU / GPU 占用（GPU 是整机口径，无法归因到单进程）。
+        tvUsage = TextView(host).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(Color.parseColor("#37474F"))
+            setPadding(px(12), px(7), px(12), px(7))
+            setBackgroundColor(Color.parseColor("#ECEFF1"))
+            text = "全设备占用　CPU --% · GPU 读取中"
+            // 长按看数据源与说明，避免把「全设备」误当成当前进程占用。
+            setOnLongClickListener {
+                val u = GpuReader.sample(force = true)
+                Toast.makeText(host, "口径：全设备（所有核 / 整机 GPU），非单个进程\nGPU 来源：${u.gpuSource}\n${u.detail}", Toast.LENGTH_LONG).show()
+                true
+            }
+        }
+        addView(tvUsage, LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
 
         etSearch = EditText(host).apply {
             hint = "搜索进程名 / 包名 / PID"
@@ -269,9 +312,18 @@ class AllProcessView(private val host: ProcessListActivity) : LinearLayout(host)
 
     // ---- 数据 ----
 
-    /** 首次显示时才扫描；之后切回本标签直接复用现有列表。 */
+    /** 首次显示时才扫描；之后切回本标签直接复用现有列表。同时启动占用率定时刷新。 */
     fun onShown() {
+        usageVisible = true
         if (!loadedOnce) refresh()
+        handler.removeCallbacks(usageTick)
+        usageTick.run()   // 立即刷一次，不必等 2s
+    }
+
+    /** 切到「可清理」标签时暂停占用率刷新，避免后台常驻开销。 */
+    fun onHidden() {
+        usageVisible = false
+        handler.removeCallbacks(usageTick)
     }
 
     fun refresh(forceRefresh: Boolean = false) {
@@ -449,7 +501,7 @@ class AllProcessView(private val host: ProcessListActivity) : LinearLayout(host)
                     gravity = Gravity.CENTER_VERTICAL
                 }
                 val iv = ImageView(host).apply {
-                    setImageDrawable(p.icon)
+                    setImageDrawable(ProcScanner.iconForProc(host.packageManager, p))
                     scaleType = ImageView.ScaleType.FIT_CENTER
                 }
                 header.addView(iv, LayoutParams(px(48), px(48)))
@@ -621,6 +673,13 @@ class AllProcessView(private val host: ProcessListActivity) : LinearLayout(host)
     }
 
     // ---- 小工具 ----
+
+    /** 顶部占用行：全设备口径。首次采样两侧都为 null 时显示占位，之后填真实值。 */
+    private fun renderUsage(u: GpuReader.Usage) {
+        val cpu = u.cpuPercent?.let { String.format("%.0f%%", it) } ?: "--%"
+        val gpu = u.gpuPercent?.let { String.format("%.0f%%", it) } ?: "不支持"
+        tvUsage.text = "全设备占用　CPU $cpu · GPU $gpu"
+    }
 
     private fun detailMem(p: ProcScanner.Proc, kb: Long): String =
         if (!p.breakdown.usable) "—" else MemoryReader.formatKb(kb)

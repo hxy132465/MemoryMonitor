@@ -61,6 +61,7 @@ class ProcessListActivity : Activity() {
 
     override fun onDestroy() {
         ShellExec.removePermissionListener(permissionListener)
+        if (::allView.isInitialized) allView.onHidden()
         // 离开页面释放图标/映射，回到只保留悬浮窗的基线占用。
         ProcScanner.releaseCache()
         super.onDestroy()
@@ -139,8 +140,10 @@ class ProcessListActivity : Activity() {
         cleanView.visibility = if (allSelected) View.GONE else View.VISIBLE
         styleTab(tabAllText, tabAllBar, allSelected)
         styleTab(tabCleanText, tabCleanBar, !allSelected)
-        // 首次显示才扫描，之后切回直接复用已有列表。
-        if (allSelected) allView.onShown() else cleanView.onShown()
+        // 占用率定时刷新只在「全部进程」可见时跑，切到「可清理」立即暂停。
+        if (allSelected) allView.onShown() else allView.onHidden()
+        // 清理页首次显示才扫描，之后切回直接复用已有列表。
+        if (!allSelected) cleanView.onShown()
     }
 
     private fun styleTab(text: TextView, indicator: View, selected: Boolean) {

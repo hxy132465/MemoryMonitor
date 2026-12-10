@@ -76,7 +76,6 @@ object ProcScanner {
         val processName: String,
         val packageName: String?,
         val label: String,
-        val icon: Drawable?,
         val rssKb: Long,
         val cpu: Float,
         val isSystem: Boolean,
@@ -112,7 +111,7 @@ object ProcScanner {
 
     private const val HZ = 100.0 // Android standard USER_HZ
     /** Cap cached icons: only the few rows currently on screen need a Drawable. */
-    private const val MAX_ICON_CACHE = 48
+    private const val MAX_ICON_CACHE = 32
     /** 文本元数据缓存上限（label / 是否系统应用），数量级远小于内存占用。 */
     private const val MAX_META_CACHE = 600
     private var prevJiffies: Map<Int, Long> = emptyMap()
@@ -181,7 +180,7 @@ object ProcScanner {
 
     /**
      * 取共享快照。TTL 内且非空才命中；过期返回 null 让调用方重新扫描。
-     * 注意：快照含 Drawable 引用，调用方用完即弃，不长期持有。
+     * Proc 已不含 Drawable（图标按需取），快照只是轻量的文本/数值列表。
      */
     fun takeSnapshot(): List<Proc>? {
         val s = sharedSnapshot ?: return null
@@ -260,7 +259,6 @@ object ProcScanner {
                 processName = if (isKernel) "" else procName,
                 packageName = pkg,
                 label = label,
-                icon = if (pkg != null) iconFor(pm, pkg) else genericIcon(pm),
                 rssKb = raw.rssKb,
                 cpu = cpu,
                 isSystem = isSystem,
@@ -274,6 +272,31 @@ object ProcScanner {
         prevJiffies = jiffies
         prevTimeMs = now
         return out
+    }
+
+    /**
+     * 轻量刷新 CPU%：只重读 /proc jiffies 并按新的时间差重算每个进程占用，
+     * 不重跑 ps、不读 smaps、不做包名/图标解析。供进程页 2s 定时调用，
+     * 让 CPU 真正实时更新，而开销只有一次极快的 /proc 遍历。
+     *
+     * 关键：先用旧基线算完所有进程差值，再覆盖 prevJiffies，不能在 map 中途覆盖。
+     * 间隔过短（<0.2s）或全局 jiffies 没推进时保留原值，避免抖动成 0 或虚高。
+     */
+    fun refreshCpu(procs: List<Proc>): List<Proc> {
+        if (procs.isEmpty()) return procs
+        val now = System.currentTimeMillis()
+        val jiffies = readJiffies()
+        val old = prevJiffies
+        val elapsedSec = if (prevTimeMs > 0) (now - prevTimeMs) / 1000.0 else 0.0
+        val totalDelta = (jiffies.values.sum() - old.values.sum()).coerceAtLeast(0).toDouble()
+        prevJiffies = jiffies
+        prevTimeMs = now
+        if (elapsedSec <= 0.2 || totalDelta <= 0) return procs
+        return procs.map { p ->
+            val d = (jiffies[p.pid] ?: 0L) - (old[p.pid] ?: 0L)
+            val cpu = if (d > 0) ((d.toDouble() / HZ) / elapsedSec * 100.0).toFloat().coerceAtMost(100f) else 0f
+            p.copy(cpu = cpu)
+        }
     }
 
     /** 进程表一行：来自 ps，name 为完整进程名（args 首段）或内核 comm。 */
@@ -390,6 +413,13 @@ object ProcScanner {
         if (d != null) iconCache[pkg] = d
         return d ?: genericIcon(pm)
     }
+
+    /**
+     * 为列表可见行按需取图标。Proc 不再持有 Drawable（几百个图标 Bitmap 常驻是内存大头），
+     * 只在 getView 渲染这一行时才查 LRU 缓存，缓存外的 Drawable 可被 GC 回收。
+     */
+    fun iconForProc(pm: PackageManager, p: Proc): Drawable? =
+        if (p.packageName != null) iconFor(pm, p.packageName) else genericIcon(pm)
 
     private fun genericIcon(pm: PackageManager): Drawable =
         genericIcon ?: try {
