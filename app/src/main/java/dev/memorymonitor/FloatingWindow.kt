@@ -621,20 +621,19 @@ class FloatingWindow(
         header.addView(tvSummary)
         root.addView(header)
 
-        // 全设备 CPU 占用 / GPU 频率行：紧跟 header，折叠时也常驻可见。
+        // 全设备 CPU 占用 / GPU 频率行：移入展开区（detailBox），仅展开后可见。
         // GPU 是整机口径（Android 无按进程 GPU API），长按看数据源说明。
         tvUsage = TextView(context).apply {
             text = "CPU --% · GPU --MHz"
             setTextColor(Color.parseColor("#B3FFFFFF"))
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10f)
-            setPadding(dp(10), 0, dp(10), dp(2))
+            setPadding(dp(10), dp(2), dp(10), dp(2))
             setOnLongClickListener {
                 val u = GpuReader.sample(force = true)
                 Toast.makeText(context, "全设备口径（非单个进程）\nCPU=占用率，GPU=当前频率\nGPU 来源：${u.gpuSource}\n${u.detail}", Toast.LENGTH_LONG).show()
                 true
             }
         }
-        root.addView(tvUsage)
 
         bar = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
@@ -650,6 +649,8 @@ class FloatingWindow(
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
         }
+        // CPU/GPU 行作为展开区第一行，折叠时随 detailBox 一起隐藏。
+        tvUsage?.let { detailBox?.addView(it) }
         tvDetail = TextView(context).apply {
             setTextColor(Color.parseColor("#B3FFFFFF"))
         }
