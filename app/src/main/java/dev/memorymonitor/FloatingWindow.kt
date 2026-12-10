@@ -307,7 +307,7 @@ class FloatingWindow(
     }
 
     /**
-     * 全设备 CPU/GPU 占用：在 update 的采样节奏上起一次性后台线程读 sysfs，
+     * 全设备 CPU 占用 / GPU 频率：在 update 的采样节奏上起一次性后台线程读 sysfs，
      * 回主线程更新。GpuReader 内部有 350ms 节流与差值基线，重复调用开销很小；
      * 文本未变时不碰 View。读不到 GPU 时如实显示「不支持」，不造假。
      */
@@ -318,7 +318,7 @@ class FloatingWindow(
         Thread {
             val u = GpuReader.sample()
             val cpu = u.cpuPercent?.let { String.format("%.0f%%", it) } ?: "--%"
-            val gpu = u.gpuPercent?.let { String.format("%.0f%%", it) } ?: "不支持"
+            val gpu = u.gpuFreqMhz?.let { "${it}MHz" } ?: "不支持"
             val text = "CPU $cpu · GPU $gpu（全设备）"
             handler.post {
                 if (!added || text == lastUsageText) return@post
@@ -621,16 +621,16 @@ class FloatingWindow(
         header.addView(tvSummary)
         root.addView(header)
 
-        // 全设备 CPU / GPU 占用行：紧跟 header，折叠时也常驻可见。
+        // 全设备 CPU 占用 / GPU 频率行：紧跟 header，折叠时也常驻可见。
         // GPU 是整机口径（Android 无按进程 GPU API），长按看数据源说明。
         tvUsage = TextView(context).apply {
-            text = "CPU --% · GPU 读取中"
+            text = "CPU --% · GPU --MHz"
             setTextColor(Color.parseColor("#B3FFFFFF"))
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10f)
             setPadding(dp(10), 0, dp(10), dp(2))
             setOnLongClickListener {
                 val u = GpuReader.sample(force = true)
-                Toast.makeText(context, "全设备口径（非单个进程）\nGPU 来源：${u.gpuSource}\n${u.detail}", Toast.LENGTH_LONG).show()
+                Toast.makeText(context, "全设备口径（非单个进程）\nCPU=占用率，GPU=当前频率\nGPU 来源：${u.gpuSource}\n${u.detail}", Toast.LENGTH_LONG).show()
                 true
             }
         }
